@@ -1,0 +1,21 @@
+# Virtual environments & Python bytecode
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Personal config, secrets, named profiles & runtime state (never commit)
+colab_auto_config.json
+session_bindings.json
+profiles/
+*.log
+*.bak
+*.tmp
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
