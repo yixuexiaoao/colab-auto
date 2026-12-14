@@ -102,7 +102,7 @@ cd colab-auto
      - **连接与运行**：**`🌐 网页打开`**、**`▶ 运行笔记`**、**`复制直连链接`**、**`SSH 终端`**（自动应用 403 WebSocket 补丁）、**`释放会话`**。
      - **运维与监护**：**`健康探针`**、**`GPU 遥测`**、**`保活心跳`**、**`防空烧`**、**`重启内核`**；底部监护状态栏同时显示当前会话**已运行时长与参考 CU 消耗估算**。
      - **工作区与开发**：**`文件传输`**（非模态远程文件管理器：目录浏览 `/content`、上传、下载与二次确认删除）、**`VS Code SSH`**（自定义端口转发如 `6006, 8888`、预览/复制配置、幂等写入 `~/.ssh/config` 并一键拉起 VS Code Remote-SSH）、**`导出历史`**（将 `colab exec` 执行记录导出为 `.ipynb` / `.md` / `.txt` / `.jsonl`）。
-   - 底部日志区支持按 **`全部 / 仅告警与错误 / 仅成功`** 过滤与导出日志文件；所有报错与告警均写入日志区与调试窗（不弹阻断式错误框）。
+   - 底部日志区支持按 **`全部 / 仅告警与错误 / 仅成功`** 过滤与导出日志文件（**导出文件默认自动脱敏**临时隧道地址、Drive 笔记本 ID、本机用户路径与 Token；「📋 复制 API」「🌐 访问检测」仅写入剪贴板/浏览器而不在日志中留下明文公网 URL）；所有报错与告警均写入日志区与调试窗（不弹阻断式错误框）。
 
 ---
 
@@ -248,7 +248,7 @@ colab-auto/
 ├── colab_ssh_helper.py           # SSH 诊断、Ed25519 生成、VS Code Remote-SSH 配置与 403 补丁
 ├── colab_autorun.user.js         # Tampermonkey/Violentmonkey 自动运行与防断连脚本 (v1.3.0)
 ├── colab_auto_config.example.json# 全脱敏默认配置模板（可复制为 colab_auto_config.json 使用）
-├── CHANGELOG.md                  # 中文版本更新日志（v1.0.0 ~ v2.0.0）
+├── CHANGELOG.md                  # 中文版本更新日志（v1.0.0 ~ v2.0.1）
 ├── gui.cmd / start.cmd / colab.cmd# Windows 启动与快捷 CLI 入口
 ├── pyproject.toml / uv.lock      # Python >= 3.12 与 google-colab-cli >= 0.8.0 依赖锁定
 └── .gitignore                    # 排除 .venv/、colab_auto_config.json、session_bindings.json、session_notebook_states.json、profiles/
@@ -258,7 +258,7 @@ colab-auto/
 
 ## 隐私与安全说明
 
-- **本地配置隔离**：实际使用的 `colab_auto_config.json`（含个人 Drive 链接、Webhook 密钥）、`profiles/*.json`、`session_bindings.json`、`session_notebook_states.json` 与 `.venv/` 均已写入 `.gitignore`；本工具日志及 `--doctor` 诊断也会自动对代理凭据和运行时 Token 做 `<REDACTED>` 脱敏处理。
+- **本地配置与日志导出隔离**：实际使用的 `colab_auto_config.json`（含个人 Drive 链接、Webhook 密钥）、`profiles/*.json`、`session_bindings.json`、`session_notebook_states.json` 与 `.venv/` 均已写入 `.gitignore`；`--doctor`、`--webhook` 日志与 GUI **「导出日志...」** 均会自动对代理凭据、运行时 Token、临时公网隧道 URL、Drive 笔记本 ID 与本机用户路径做 `<REDACTED>` 脱敏处理，「📋 复制 API」亦不会将明文隧道地址写入日志。
 - **OAuth 凭据保管**：登录授权交由 `google-colab-cli` 保存在操作系统原生密钥库（Windows Credential Manager / Keyring）与本地 `~/.config/colab-cli/` 中，仓库本身不包含也不传输任何 OAuth Client Secret 或用户私钥。
 - **使用提醒**：切勿将包含真实 Webhook Key、Telegram Bot Token 或私人云盘链接的配置文件提交到公开仓库。
 

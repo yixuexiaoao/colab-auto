@@ -2,6 +2,19 @@
 
 本文件记录 `colab-auto` 的版本迭代说明、核心功能变更与稳定性修复。
 
+## [v2.0.1] - 2026-12-14
+
+### 修复
+- **公网 API 复制/访问防日志外泄**：主界面选中栏「📋 复制 API」以及双栏调试控制台「📋 复制公网 API」「🌐 访问检测」操作保留完整剪贴板内容与浏览器跳转能力，但不再将明文临时公网隧道地址（如 `trycloudflare.com` / `ngrok` / `gradio.live`）写入主日志或调试日志，避免外发排错日志时误泄露服务入口。
+
+### 优化
+- **运行日志默认脱敏导出**：在 `export_logs_dialog`（「导出日志...」）新增 `_sanitize_exported_log_text` 自动脱敏管线，导出文件默认对临时公网隧道 URL、Google Drive 笔记本 ID、常见 Webhook Token、查询参数/Bearer 令牌及本机用户目录路径进行 `<REDACTED_TUNNEL>` / `<REDACTED_DRIVE_ID>` / `<REDACTED>` / `<USER>` 脱敏处理，同时保留GUI 界面实时查看的完整性。
+
+### 验证
+- 全量 8 个 Python 模块 `py_compile`、`node --check colab_autorun.user.js`、`--doctor` 环境自检（`7 正常，0 警告，0 错误`）、零弹窗校验（`0`）与全部 **145 项离线单元测试**通过（新增脱敏专项回归测试）。
+
+---
+
 ## [v2.0.0] - 2026-12-14
 
 ### 新增

@@ -39,6 +39,39 @@ EVENT_POLL_BATCH_LIMIT = 200
 MAX_LOG_BUFFER_ENTRIES = 20000
 LOG_FILTER_OPTIONS: tuple[str, ...] = ("全部", "仅告警与错误", "仅成功")
 
+_LOG_TUNNEL_URL_RE = re.compile(
+    r"https?://[A-Za-z0-9-]+(?:\.trycloudflare\.com|\.ngrok-free\.app|\.ngrok\.io|\.gradio\.live)(?:/[^\s'\"<>)\]]*)?",
+    re.IGNORECASE,
+)
+_LOG_DRIVE_URL_ID_RE = re.compile(
+    r"(https?://(?:colab\.research\.google\.com|colab\.sandbox\.google\.com|drive\.google\.com)/(?:drive/|file/d/))[A-Za-z0-9_-]{8,}",
+    re.IGNORECASE,
+)
+_LOG_WEBHOOK_PATH_RE = re.compile(
+    r"(https?://(?:open\.feishu\.cn/open-apis/bot/v2/hook/|open\.larksuite\.com/open-apis/bot/v2/hook/|discord\.com/api/webhooks/\d+/|discordapp\.com/api/webhooks/\d+/|api\.telegram\.org/bot))[^\s/?#'\"<>)\]]+",
+    re.IGNORECASE,
+)
+_LOG_QUERY_SECRET_RE = re.compile(
+    r"((?:\b(?:access_token|refresh_token|proxy_token|api_key|token|secret|key)\s*[:=]\s*|Bearer\s+))(?:[\"'][^\s\"'&<>)\]]+[\"']|[^\s&'\"<>)\]]+)",
+    re.IGNORECASE,
+)
+_LOG_LOCAL_USER_DIR_RE = re.compile(
+    r"((?:[A-Za-z]:[/\\]Users[/\\]|/(?:Users|home)/))[^/\\\s'\"<>)\]]+",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_exported_log_text(text: str) -> str:
+    """Redact temporary tunnel URLs, Drive IDs, tokens, and local user paths before exporting logs."""
+    if not text:
+        return ""
+    cleaned = _LOG_TUNNEL_URL_RE.sub("https://<REDACTED_TUNNEL>", text)
+    cleaned = _LOG_DRIVE_URL_ID_RE.sub(r"\1<REDACTED_DRIVE_ID>", cleaned)
+    cleaned = _LOG_WEBHOOK_PATH_RE.sub(r"\1<REDACTED>", cleaned)
+    cleaned = _LOG_QUERY_SECRET_RE.sub(r"\1<REDACTED>", cleaned)
+    cleaned = _LOG_LOCAL_USER_DIR_RE.sub(r"\1<USER>", cleaned)
+    return cleaned
+
 THEMES: dict[str, dict[str, Any]] = {
     "light": {
         "bg": "#F4F6F9",
@@ -4370,7 +4403,7 @@ class ColabAutoApp:
         if not path:
             return
         try:
-            content = self.log_text.get("1.0", "end-1c")
+            content = _sanitize_exported_log_text(self.log_text.get("1.0", "end-1c"))
             Path(path).write_text(content, encoding="utf-8")
         except OSError as exc:
             self.append_log(
@@ -4380,7 +4413,7 @@ class ColabAutoApp:
             return
         self.append_log(
             "INFO",
-            f"[{_format_bjt_clock(self._clock())} BJT] 日志已导出至 {path}",
+            f"[{_format_bjt_clock(self._clock())} BJT] 日志已自动脱敏导出至 {path}",
         )
 
     # ------------------------------------------------------------------
@@ -4974,7 +5007,7 @@ class ColabAutoApp:
         if ok:
             self.append_log(
                 "SUCCESS",
-                f"[{_format_bjt_clock(self._clock())} BJT] 已复制外部公网 API 地址: {self.nb_status_api_url}",
+                f"[{_format_bjt_clock(self._clock())} BJT] 已复制外部公网 API 地址到剪贴板（为防止日志外泄，完整地址未写入日志）。",
             )
         return ok
 
@@ -5622,8 +5655,12 @@ class ColabAutoApp:
         def _copy_pub_api() -> None:
             u = public_url_var.get().strip()
             if u.startswith("http"):
-                self.copy_text_to_clipboard(u)
-                self._append_debug_window_line(sess_key, "SUCCESS", f"[提示] 已复制外部公网 OpenAI Base URL: {u}")
+                if self.copy_text_to_clipboard(u):
+                    self._append_debug_window_line(
+                        sess_key,
+                        "SUCCESS",
+                        "[提示] 已复制外部公网 API 地址到剪贴板（完整地址未写入日志）。",
+                    )
             else:
                 self._append_debug_window_line(sess_key, "WARN", "[提示] 尚未检测到外部公网 API 地址，请等待内核执行输出。")
 
@@ -5631,7 +5668,27 @@ class ColabAutoApp:
             u = public_url_var.get().strip()
             if u.startswith("http"):
                 target_u = f"{u.rstrip('/')}/models" if u.endswith("/v1") else u
-                grabber.open_session_in_browser(target_u, opener=self._browser_opener, clock=self._clock, log_callback=self.append_log)
+                try:
+                    opened = bool(self._browser_opener(target_u, new=2))
+                except Exception as exc:
+                    self._append_debug_window_line(
+                        sess_key,
+                        "WARN",
+                        f"[提示] 打开外部公网 API 检测页失败：{exc}",
+                    )
+                    return
+                if opened:
+                    self._append_debug_window_line(
+                        sess_key,
+                        "INFO",
+                        "[提示] 已在浏览器打开外部公网 API 检测页（完整地址未写入日志）。",
+                    )
+                else:
+                    self._append_debug_window_line(
+                        sess_key,
+                        "WARN",
+                        "[提示] 无法在浏览器打开外部公网 API 检测页。",
+                    )
 
         ttk.Button(api_bar, text="📋 复制公网 API", style="Small.TButton", command=_copy_pub_api).pack(side="left", padx=(0, 4))
         ttk.Button(api_bar, text="🌐 访问检测", style="Small.TButton", command=_visit_pub_api).pack(side="left")
