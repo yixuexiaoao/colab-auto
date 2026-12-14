@@ -861,6 +861,26 @@ def _save_local_session_state(
             pass
 
 
+def _format_request_error_body(exc: Any) -> str:
+    """Return a concise, XSSI-stripped, token-redacted preview of `ColabRequestError.response_body`."""
+    raw = getattr(exc, "response_body", None)
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    cleaned = raw.lstrip()
+    if cleaned.startswith(")]}'"):
+        cleaned = cleaned[4:].lstrip()
+    collapsed = " ".join(cleaned.splitlines()).strip()
+    collapsed = re.sub(
+        r"(Bearer\s+|token[\"']?\s*[:=]\s*[\"']?)([A-Za-z0-9._\-]{8,})",
+        r"\1<REDACTED>",
+        collapsed,
+        flags=re.IGNORECASE,
+    )
+    if len(collapsed) > 220:
+        collapsed = collapsed[:217].rstrip() + "..."
+    return collapsed
+
+
 def allocate_bound_session(
     *,
     gpu: str,
@@ -958,17 +978,19 @@ def allocate_bound_session(
             }
         except ColabRequestError as exc:
             status = get_status_code(exc)
+            body_preview = _format_request_error_body(exc)
+            body_suffix = f" | {body_preview}" if body_preview else ""
             if status == 400 and accelerator != Accelerator.NONE:
                 return {
                     "ok": False,
                     "error": (
                         f"Backend rejected accelerator '{accelerator.value}' (HTTP 400): "
-                        "account may lack quota or entitlement."
+                        f"account may lack quota or entitlement.{body_suffix}"
                     ),
                 }
             return {
                 "ok": False,
-                "error": f"HTTP {status or '?'}: {exc}",
+                "error": f"HTTP {status or '?'}: {exc}{body_suffix}",
             }
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -1026,6 +1048,17 @@ def allocate_bound_session(
             http_session=http_session,
         )
 
+        # Refresh existing session_name BEFORE writing so reused endpoints never duplicate in sessions.json
+        try:
+            if state_obj is not None and hasattr(state_obj, "store"):
+                existing_local = state_obj.store.list()
+                for s_name, s_state in existing_local.items():
+                    if getattr(s_state, "endpoint", None) == endpoint:
+                        name = s_name
+                        break
+        except Exception:
+            pass
+
         machine_shape_name = (
             Shape.HIGH_RAM.name if shape == Shape.HIGH_RAM else Shape.STANDARD.name
         )
@@ -1041,17 +1074,6 @@ def allocate_bound_session(
             machine_shape_name=machine_shape_name,
             kernel_id=kernel_id,
         )
-
-        # Refresh existing session_name if endpoint already had one locally
-        try:
-            if state_obj is not None and hasattr(state_obj, "store"):
-                existing_local = state_obj.store.list()
-                for s_name, s_state in existing_local.items():
-                    if s_state.endpoint == endpoint:
-                        name = s_name
-                        break
-        except Exception:
-            pass
 
         binding = SessionBinding(
             endpoint=endpoint,

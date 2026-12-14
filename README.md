@@ -3,7 +3,7 @@
 基于 [`googlecolab/google-colab-cli`](https://github.com/googlecolab/google-colab-cli) 构建的 **Google Colab GPU/TPU 定时抢卡、原生笔记本会话绑定、自动运行与运维控制台**，同时提供高 DPI 桌面图形界面（Tkinter GUI）与自动化命令行脚本（CLI）。
 
 > [!NOTE]
-> 本项目仓库默认已通过 [`.gitignore`](.gitignore) 屏蔽本地 `.venv/`、个人配置（`colab_auto_config.json`）、命名配置目录（`profiles/`）与本地绑定状态（`session_bindings.json`），不会上传任何个人账号凭据、Webhook 密钥或私人笔记链接。
+> 本项目仓库默认已通过 [`.gitignore`](.gitignore) 屏蔽本地 `.venv/`、个人配置（`colab_auto_config.json`）、命名配置目录（`profiles/`）、本地绑定状态（`session_bindings.json`）与运行时笔记日志状态（`session_notebook_states.json`），不会上传任何个人账号凭据、Webhook 密钥或私人笔记链接。
 
 ---
 
@@ -13,14 +13,27 @@
 - **原生笔记本会话绑定（打开即接入）**：根据 Google Drive / Colab / GitHub / Gist / `empty.ipynb` 链接计算前端一致的 `nbh` 哈希并在运行时 proxy 预注册 `/api/sessions`，解决打开浏览器后显示「未知笔记本 / 代码执行程序已断开连接」且无法切换到已抢机器的问题。
 - **防风控节流守护 (`GrabPacer`)**：内置三档节奏预设（`稳健防风控(推荐)` / `均衡模式` / `标准快速`），提供型号间随机抖动、429/CAPTCHA/412 错误分类、单型号冷却、自适应指数退避与滚动 1 小时请求上限控制。
 - **抢卡后自动运行笔记（双方案互补）**：
-  - **`kernel` 模式（免插件）**：通过 `colab exec` 内核通道运行 VM 路径（`/content/...`、`/drive/...`）、本地 `.ipynb`/`.py` 或公开 GitHub 笔记本；针对开启了浏览器打开的私有 Google Drive 链接，会自动附加 `#colab_auto_run=1` 交由油猴脚本处理。
-  - **`browser_script` 模式（网页 UI 全部运行）**：搭配仓库内置的 [`colab_autorun.user.js`](colab_autorun.user.js)（v1.2.0），支持穿透 Shadow DOM 等待连接就绪并触发 `Ctrl+F9 / Cmd+F9` 全部运行，同时内置温和的浏览器端防断连保活（遇到 CAPTCHA 会自动暂停交由人工处理）。
+  - **`kernel` 模式（免插件）**：通过 `colab exec` 内核通道运行 VM 路径（`/content/...`、`/drive/...`）、本地 `.ipynb`/`.py`、公开 **GitHub** 仓库或 **GitHub Gist** 笔记本；支持单元跳过标记（`metadata.tags` 含 `skip-autorun` 或代码含 `# colab-auto: skip`，绝不修改本地源文件）与 **单单元报错继续执行 (`--auto-run-continue-on-error`)**，并针对 `/content/drive/` 提供 10 秒挂载刷盘等待及瞬态连接异常 1 次自动重试；针对私有 Google Drive 链接（路径留空时），抢卡及手动点击「运行笔记」均会自动附加 `#colab_auto_run=1` 交由浏览器油猴脚本接力。
+  - **`browser_script` 模式（网页 UI 全部运行）**：搭配仓库内置的 [`colab_autorun.user.js`](colab_autorun.user.js)（**v1.3.0**），支持 O(1) 短路穿透 Shadow DOM 等待就绪并触发 `Ctrl+F9 / Cmd+F9` 全部运行，内置 **防重复运行保护**、**自动确认「不受信任笔记本 / Run anyway / 仍然运行」弹窗**（严格跳过 CAPTCHA 与无 GPU 警告）、12 秒触发核验与单次自动升级回退、右下角非阻塞状态浮层以及温和浏览器端防断连保活。
   - **`both` 模式**：先内核执行并同步附带网页自动运行锚点。
-- **非侵入式运维监控与真关机**：
-  - **运行时代理保活心跳 (`probe_channel="proxy"`)**：优先读取运行时代理 `/api/kernels` 与 `/api/sessions`（支持 `sessions.json` 并发读重试、XSSI 剥离与超时重试），在笔记执行（`BUSY`）期间**不向内核注入代码**；且跨线程 `colab ssh` 由互斥锁串行保护，并在 `colab exec` 超时后自动二次核查代理 `BUSY` 状态，大幅减少超时误报。
-  - **算力防空烧监护 (`IdleGuardEvaluator`)**：按显卡型号功耗阈值与 GPU 利用率判定连续空载时长，触发预警与可选云端二次核验真关机（支持 `[?]` 孤儿会话解绑）。
-  - **纯日志排错与防误触界面**：全部报错与预警统一带「解决办法：」写入日志面板而不弹模态阻塞窗；关闭态下拉框/数值框已解除滚轮误改绑定（防止滚动设置页时意外将认证模式从 `oauth2` 误触成 `adc`）。
-- **多渠道通知与抢卡后初始化流水线**：支持自动打开浏览器、复制链接、Windows Toast、三档提示音、系统语音播报（TTS）、Webhook（飞书 / 钉钉 / 企业微信 / Discord / ntfy / Bark / Telegram / 通用 JSON）、自定义命令行脚本，以及抢卡后自动挂载 Drive、安装依赖包、执行初始化脚本。
+- **非侵入式运维监控、开发工作区联动与真关机**：
+  - **运行时代理快路径与自适应冷却 (`probe_channel="proxy"`)**：本地会话 Token 有效期充足（距过期 ≥ 6 分钟）时直接通过进程内代理 `/api/kernels` 探测，跳过 `colab status` 子进程冷启动；`query_gpu_telemetry` 连续多次 SSH 失败时进入 180 秒自适应冷却并优先由代理探测 `BUSY` 状态，大幅减少 20 秒超时等待；跨线程 `colab ssh` 仍由互斥锁串行保护。
+  - **算力防空烧监护、CU 估算与断连自动重抢**：按显卡型号功耗阈值与 GPU 利用率判定空载时长，触发预警与可选云端二次核验真关机（支持 `[?]` 孤儿会话解绑）；状态栏实时显示当前会话**已运行时长与估算 CU 消耗**（如 `已运行 12m · 约 1.74 CU`）；开启 **断连自动重抢 (`--auto-regrab`)** 后，保活确认会话已释放（`NOT_FOUND`）时自动拉起新一轮抢卡。
+  - **工作区文件传输、VS Code Remote-SSH 与历史导出**：GUI 右侧「工作区与开发」提供非模态**远程文件管理器**（浏览 `/content` 目录、上传、下载与二次确认删除）、**VS Code Remote-SSH 配置与端口转发**（自动生成带 403 WebSocket 补丁 `ProxyCommand` 与 `LocalForward` 的 `~/.ssh/config` 块并一键拉起 VS Code，CLI 亦提供 `--export-ssh-config` / `--ssh-forward-ports`），以及 **执行历史导出**（`.ipynb` / `.md` / `.txt` / `.jsonl`）。
+  - **纯日志排错、防抖预览与防误触界面**：全部报错与预警统一带「解决办法：」写入日志面板而不弹错误/警告阻塞窗；表单输入对 CLI 预览与指标估算启用 **80ms 防抖**；关闭态下拉框/数值框已解除滚轮误改绑定。
+- **并发多渠道通知与抢卡后初始化流水线**：先同步完成复制链接与打开浏览器，再并发派发 Windows Toast、三档提示音、系统语音播报（TTS）、Webhook（飞书 / 钉钉 / 企业微信 / Discord / ntfy / Bark / Telegram / 通用 JSON）与自定义命令行脚本，显著降低多渠道通知耗时；支持抢卡后自动挂载 Drive、安装依赖包、执行初始化脚本。
+
+---
+
+## 最新更新说明（v2.0.0）
+
+详细版本记录请参阅 [`CHANGELOG.md`](CHANGELOG.md)，本次核心新增与优化如下：
+
+- **双栏内核状态与调试控制台**：右侧活跃会话选中栏内置笔记状态徽章与 `📋 笔记控制台`、`🔄 查状态`、`📋 复制 API`；双栏调试窗支持左侧可视化修改本地 `.ipynb` `# @param` 参数与按单元勾选调试，右侧实时流式显示内核输出并自动捕获 `trycloudflare.com` / `ngrok` / `gradio.live` 外部公网 API。
+- **`.ipynb` 参数配置 & 容错执行**：Tab ①「参数...」按钮与调试窗均支持无损类型写回 `# @param` 表单（保留 `{type:"raw"}` 等数值字面量）；支持单元跳过（`# colab-auto: skip` / `skip-autorun`）、`--auto-run-continue-on-error` 与基于实时输出的 `idle_timeout` 空闲超时控制。
+- **探活提速与防风控增强**：`probe_session_health` 在 Token 有效期内优先直连运行时代理快路径；`query_gpu_telemetry` 连续 SSH 失败进入 180 秒冷却并复用代理结果；`classify_assign_error` 优先识别 `HTTP 403` 响应体中的限流/CAPTCHA 信号，`TIMEOUT_ERROR_PATTERNS` 增补 `504` 超时云端对账。
+- **零阻断弹窗 & 紧凑界面**：全链路报错/警告统一归档到实时日志与调试窗（0 弹窗干扰）；日志采用 1 秒防抖落盘与 5,000 行上限控制；右栏按键紧凑对齐适配 `940x650` 窗口。
+- **油猴脚本 v1.3.0**：新增运行中防重复触发保护、非敏感确认弹窗自动确认、12 秒触发核验回退、右下角状态浮层与温和保活。
 
 ---
 
@@ -71,21 +84,25 @@ cd colab-auto
 1. **页签 ①「抢卡与目标」**：
    - 在 **① 加速器勾选与优先级排序** 中勾选所需 GPU/TPU（如 `L4`、`A100`、`G4`、`T4`、`H100`、`V5E1`、`V6E1`）并调整先后顺序。
    - 在 **② 目标笔记本与自动运行** 中填入你的目标笔记本直连 URL，保持勾选 **「抢卡时绑定目标笔记本会话（推荐）」**。若需打开后自动运行：
-     - 私有 Google Drive 笔记本且已开启浏览器打开：建议运行方式选择 **「浏览器油猴脚本」**，并在浏览器安装导入 [`colab_autorun.user.js`](colab_autorun.user.js)（面板提供一键复制/导出）；即使保持「内核直接执行」且路径留空，打开浏览器时也会自动附加 `#colab_auto_run=1`。
-     - 本地 `.ipynb`/`.py` 或公开 GitHub 链接 / VM 内 `/content/drive/...` 路径：选择 **「内核直接执行」** 即可免插件执行。
+     - 本地 `.ipynb`/`.py`、公开 GitHub / Gist 链接或 VM 内 `/content/drive/...` 路径：选择 **「内核直接执行」** 即可免插件执行；若使用本地 `.ipynb`，可点击路径右侧 **「参数...」** 可视化修改 `# @param` 表单参数，按需设置 **「无输出超时(秒)」**（有实时进度自动续期，`0` 表示不限）、勾选 **「单单元报错时继续运行后续单元」** 与 **「抢卡成功/内核执行时弹出独立调试展示窗口（推荐）」**，也可在代码单元添加 `# colab-auto: skip` / `skip-autorun` 标签跳过指定单元。
+     - 私有 Google Drive 笔记本且路径留空：建议运行方式选择 **「浏览器油猴脚本」**，并在浏览器安装导入 [`colab_autorun.user.js`](colab_autorun.user.js) **v1.3.0**（面板提供一键复制/导出）；即使保持「内核直接执行」且路径留空，打开浏览器或手动点击右侧「▶ 运行笔记」时也会自动附加 `#colab_auto_run=1` 并在浏览器打开。
    - 在 **③ 防风控节流与时段轮询** 中选择节奏预设（建议 **「稳健防风控(推荐)」**）与运行时间窗口（UTC+8）。
 2. **页签 ②「通知与自动化」**：
    - 勾选抢到后的动作（自动打开浏览器、桌面通知、提示音、语音播报），按需开启 Webhook（支持飞书、钉钉、企业微信、Discord、ntfy、Bark、Telegram）并可点击 **「测试通知」** 验通。
    - 按需开启抢卡后自动化流水线（挂载 Drive、自动 `pip install`、执行初始化脚本/笔记本）。
 3. **页签 ③「守护与高级」**：
-   - 按需开启 **「抢卡成功后自动开启保活心跳」**、**「抢卡成功后自动开启防空烧监护」**（实机抢卡后会自动错峰 3 秒 / 12 秒启动，防止并发冲撞）、释放后云端核验真关机与 `[?]` 孤儿会话解绑。
+   - 按需开启 **「抢卡成功后自动开启保活心跳」**、**「保活确认会话已释放时自动重新抢卡」**、**「抢卡成功后自动开启防空烧监护」**（实机抢卡后会自动错峰 3 秒 / 12 秒启动，防止并发冲撞）、释放后云端核验真关机与 `[?]` 孤儿会话解绑。
    - **重要认证提示**：个人 Google 账号使用 **`默认(空)`** 或 **`oauth2`** 即可，**切勿选择 `adc`**（仅限已配置 `gcloud auth application-default login` 的云环境）。界面已禁用关闭态下拉框滚轮切换以防止误改。
 4. **页签 ④「配置方案与界面」**：
    - 可将当前整套设置 **「另存为新名称...」** 到 `profiles/`（支持多个账号/机型独立方案切换），也可切换浅色/深色主题、窗口置顶及日志字号。
 5. **右侧「活跃会话与控制」面板**：
    - 顶部工具栏：**`刷新`**、**`查配额`**、**`新建 CPU`**、**`OAuth 登录`**、**`SSH 密钥`**（一键生成与现有 `id_rsa` 共存的 Ed25519 公钥）。
-   - 会话列表与单会话操作：刷新或抢卡成功后仅 1 个会话时会自动选中（多人多卡亦可手动点选，刷新列表保留选中行）；下方可一键执行 **`浏览器打开`**、**`运行笔记`**、**`复制直连链接`**、**`SSH 终端`**（自动应用 403 WebSocket 补丁）、**`释放会话`**、**`健康探针`**、**`GPU 遥测`**、**`保活心跳`**、**`防空烧`**、**`重启内核`**。
-   - 底部日志区支持按 **`全部 / 仅告警与错误 / 仅成功`** 过滤与导出日志文件。
+   - **选中会话与实时笔记状态条**：刷新或抢卡成功后仅 1 个会话时会自动选中（多人多卡亦可手动点选，刷新列表保留选中行）。选中栏右侧显示实时笔记状态徽章，下方集成 **`📋 笔记控制台`**（打开双栏调试窗：左侧修改 `# @param` 参数与按单元勾选调试，右侧实时查看内核日志与自动捕获的外部公网 API；支持 `▶ 直接运行笔记` 与 `🌐 打开笔记手动运行`）、**`🔄 查状态`** 与 **`📋 复制 API`**。
+   - 会话列表与三行操作栏：
+     - **连接与运行**：**`🌐 网页打开`**、**`▶ 运行笔记`**、**`复制直连链接`**、**`SSH 终端`**（自动应用 403 WebSocket 补丁）、**`释放会话`**。
+     - **运维与监护**：**`健康探针`**、**`GPU 遥测`**、**`保活心跳`**、**`防空烧`**、**`重启内核`**；底部监护状态栏同时显示当前会话**已运行时长与参考 CU 消耗估算**。
+     - **工作区与开发**：**`文件传输`**（非模态远程文件管理器：目录浏览 `/content`、上传、下载与二次确认删除）、**`VS Code SSH`**（自定义端口转发如 `6006, 8888`、预览/复制配置、幂等写入 `~/.ssh/config` 并一键拉起 VS Code Remote-SSH）、**`导出历史`**（将 `colab exec` 执行记录导出为 `.ipynb` / `.md` / `.txt` / `.jsonl`）。
+   - 底部日志区支持按 **`全部 / 仅告警与错误 / 仅成功`** 过滤与导出日志文件；所有报错与告警均写入日志区与调试窗（不弹阻断式错误框）。
 
 ---
 
@@ -97,13 +114,14 @@ cd colab-auto
 
 1. **内核直接执行（`kernel` 模式，免插件）**
    - 抢卡或点击右侧 **「运行笔记」** 时，由 [`colab_notebook_runner.py`](colab_notebook_runner.py) 通过 `colab exec` Jupyter 内核通道直接运行代码/单元格：
-     - **VM 路径**：`/content/xxx.ipynb`、`/content/xxx.py`、`/drive/MyDrive/xxx.ipynb` 直接在云端环境执行（执行 `.ipynb` 单元时使用 `store_history=False`）。
+     - **VM 路径**：`/content/xxx.ipynb`、`/content/xxx.py`、`/drive/MyDrive/xxx.ipynb` 直接在云端环境执行（执行 `.ipynb` 单元时包裹在局部函数隔离全局命名空间并使用 `store_history=False`；遇到 `/content/drive/` 或 `/drive/` 时自动等待最多 10 秒以待挂载刷盘）。
      - **本地 `.ipynb` / `.py` 文件**：通过 `TemporaryDirectory` 复制临时副本执行并在结束后自动清理，不污染源文件。
-     - **公开 GitHub 链接**：支持 `github.com/.../blob/...` 自动转换为 `raw.githubusercontent.com` 获取并执行。
-     - **私有 Google Drive 笔记说明**：因 `google-colab-cli` 默认 OAuth 作用域受限为 `drive.file`，内核通道无法匿名或直接下载他人/私人 Google Drive 笔记本。当配置为 `kernel`、路径为空、目标为 Drive 链接且启用了 `open_browser` 时，抢卡循环会自动附加 `#colab_auto_run=1` 并给出单条提示，由浏览器油猴脚本接管自动运行。
+     - **公开 GitHub / Gist 链接**：支持 `github.com/.../blob/...` 自动转 `raw.githubusercontent.com`，以及 `colab.research.google.com/gist/...`、`gist.github.com/...` 自动转 `gist.githubusercontent.com/.../raw` 获取并执行。
+     - **单元跳过与容错执行**：单元 `metadata.tags` 含 `skip-autorun` 或源码含 `# colab-auto: skip`（不区分大小写）时自动跳过（本地 `.ipynb` 仅过滤临时副本，不修改原文件）；开启 `continue_on_error`（GUI 勾选框或 CLI `--auto-run-continue-on-error`）后单单元报错会记录并继续执行后续单元；底层 `_exec_colab_subcommand` 遇到 `502`/`503`/`504`/连接重置等瞬态错误自动重试 1 次。
+     - **私有 Google Drive 笔记说明**：因 `google-colab-cli` 默认 OAuth 作用域受限为 `drive.file`，内核通道无法匿名或直接下载他人/私人 Google Drive 笔记本。当配置为 `kernel`、路径为空、目标为 Drive 链接时，抢卡（开启 `open_browser`）与 GUI 手动点击 **「运行笔记」** 均会自动附加 `#colab_auto_run=1` 并在浏览器打开，由油猴脚本接管自动运行。
 2. **浏览器油猴脚本（`browser_script` 模式，网页 UI 全部运行 + 网页端防断连）**
    - 打开浏览器时在 URL 末尾追加 `#colab_auto_run=1` 锚点（[`colab_session_binder.py`](colab_session_binder.py) 会自动清理该锚点，不影响 `nbh` 绑定哈希计算）。
-   - 将 [`colab_autorun.user.js`](colab_autorun.user.js) 导入 Tampermonkey / Violentmonkey 后，脚本在 `document-start` 捕获并移除 hash 标记（防止手动刷新重复执行），穿透 Shadow DOM 等待最多 `60` 秒至编辑器与运行时就绪后触发一次全部运行，并开启 `55~70s` 抖动防断连活动；若检测到 CAPTCHA / 人机验证会自动暂停所有动作并提示人工处理。
+   - 将 [`colab_autorun.user.js`](colab_autorun.user.js)（**v1.3.0**）导入 Tampermonkey / Violentmonkey 后，脚本在 `document-start` 捕获并移除 hash 标记，O(1) 短路穿透 Shadow DOM 等待最多 `60` 秒（含 `10` 秒连接宽限）至编辑器与运行时就绪；触发前先校验 `isNotebookAlreadyRunning()` 防止重复重跑，随后触发全部运行并进入 `12` 秒确认窗口（自动确认「不受信任笔记本 / Run anyway / 仍然运行」弹窗，严格跳过 CAPTCHA 与无 GPU 提示框；若 `3.5` 秒仍未运行则自动升级回退一次），同时展示 4 秒自动消失的右下角状态浮层并维持 `55~70s` 抖动防断连保活。
 3. **双重模式（`both`）**
    - 先通过内核执行指定笔记，同时在浏览器链接末尾附带 `#colab_auto_run=1`。
 
@@ -113,14 +131,17 @@ cd colab-auto
   - 支持型号间随机抖动（`[0.6x, 1.4x] * inter_gpu_delay_sec`）与轮询随机抖动（`[0, poll_jitter_sec]`）。
   - 错误分级处理（`classify_assign_error`）：`auth` / `rate_limit` / `notebook_conflict` 立即中止本轮避免硬撞；`too_many_sessions` (412) 与 `not_entitled` 触发单型号冷却；常规 `capacity` 无卡整轮失败才叠加自适应指数退避。
   - 支持滚动 1 小时最大尝试次数控制（`max_attempts_per_hour`）。
-- **保活心跳、防空烧与 SSH 并发保护 ([`colab_auto_ops.py`](colab_auto_ops.py))**：
-  - 读取 `sessions.json` 支持 3 次短重试以规避 `colab-cli` 写入窗口导致的 Windows 瞬态读冲突；运行时代理 `/api/kernels` 探测默认 12 秒超时（探针最高 15 秒 / 遥测预检最高 12 秒）、支持 XSSI `)]}'` 前缀剥离与 1 次瞬态超时/5xx/429 重试。
-  - 模块级 `_SSH_OPS_LOCK` 串行化跨线程 `colab ssh` 调用，避免保活与防空烧并发碰撞触发 `/colab/ssh` 并发限制（退出码 255）。
-  - 当 `colab ssh` 或 `colab exec` 因用户笔记单元刚刚开始执行（`IDLE -> BUSY`）而触发 20 秒超时，会自动通过运行时代理复核一次状态；若确认内核处于 `BUSY`，自动视为活跃执行而非超时报错。
-- **HTTP 403 WebSocket `Origin` 补丁 ([`colab_ssh_helper.py`](colab_ssh_helper.py))**：
-  - 针对 `google-colab-cli 0.8.0` 建立 `/colab/ssh` WebSocket 隧道默认未传 `suppress_origin=True` 导致 403 握手失败的问题，`--patched-ssh` 仅在内存中对 `websocket.WebSocket.connect` 与 `colab_cli.commands.ssh._proxy_command` 进行幂等包装，绝不修改 `.venv` 第三方包源码。
-- **长时驻留资源与内存防护 ([`colab_auto_gui.py`](colab_auto_gui.py))**：
-  - 所有只读文本框设置 `undo=False`、`O(1)` 行计数裁剪、`20000` 条日志镜像过滤、`4096` 上限有界事件队列分批消费、关键按钮单飞锁 `_inflight_tasks`、`run_subprocess_managed` 200KB 有界尾流与跨平台进程树终止，以及 `shutdown()` 全量定时器/追踪器/弹窗销毁。
+- **Proxy 快路径、SSH 冷却与保活/防空烧 ([`colab_auto_ops.py`](colab_auto_ops.py))**：
+  - **Proxy 直连快路径**：`probe_session_health` 在本地 `sessions.json` Token 距离过期 ≥ 6 分钟时跳过冷启动 `colab status` 子进程，直接探测运行时代理 `/api/kernels` 与 `/api/sessions`；失败或临近过期时自动回退标准 `colab status` 刷新流程。
+  - **SSH 遥测自适应冷却**：`query_gpu_telemetry` 对连续 ≥ 2 次 SSH 超时/异常的会话设置 180 秒冷却窗口（有界 64 条防泄露），期间优先通过运行时代理识别 `BUSY` 内核并直接跳过 20 秒 SSH 等待。
+  - 保留 `sessions.json` 3 次短重试、XSSI `)]}'` 剥离、`_SSH_OPS_LOCK` 跨线程串行保护与超时后代理 `BUSY` 二次核查。
+- **并发非阻塞通知与 CLI 快捷配置 ([`colab_gpu_grabber.py`](colab_gpu_grabber.py))**：
+  - `notify_success` 先同步执行复制链接与打开浏览器，随后通过线程池并发派发音效、TTS、桌面通知、Webhook 与自定义命令，显著压缩多渠道通知等待时间。
+  - 支持 `--export-ssh-config [SESSION]` 与 `--ssh-forward-ports SPEC` 一键输出可写入 `~/.ssh/config` 的 Remote-SSH 配置块。
+- **HTTP 403 WebSocket `Origin` 补丁与 Remote-SSH ([`colab_ssh_helper.py`](colab_ssh_helper.py))**：
+  - 针对 `google-colab-cli 0.8.0` 建立 `/colab/ssh` WebSocket 隧道默认未传 `suppress_origin=True` 导致 403 握手失败的问题，`--patched-ssh` 仅在内存中对 `websocket.WebSocket.connect` 与 `colab_cli.commands.ssh._proxy_command` 进行幂等包装，绝不修改 `.venv` 第三方包源码；同时为 VS Code Remote-SSH 提供 `LocalForward` 端口解析与定界块原子更新 `~/.ssh/config`。
+- **长时驻留资源与防抖优化 ([`colab_auto_gui.py`](colab_auto_gui.py))**：
+  - 表单输入对等效 CLI 预览与频率估算启用 **80ms 防抖**（配置加载与快捷键仍即时刷新）；只读文本框 `undo=False`、`O(1)` 行计数裁剪、`20000` 条日志镜像、`4096` 上限保序有界事件队列、32 条有界会话计时/CU 估算缓存、单飞锁 `_inflight_tasks`、`run_subprocess_managed` 200KB 尾流与跨平台进程树清理，以及 `shutdown()` 全量定时器/追踪器/弹窗销毁。
 
 ---
 
@@ -178,6 +199,10 @@ cd colab-auto
 # 8. 申请 TPU（V5E1 / V6E1）与抢卡后流水线示例
 .\start.cmd --gpus "V5E1,V6E1" --reuse-existing --reconcile-retryable --jitter 5 --allow-cpu-fallback
 .\start.cmd --mount-drive --post-install "accelerate,bitsandbytes" --post-exec .\init.py --auto-run-notebook --auto-run-mode kernel --auto-run-file .\train.ipynb
+
+# 9. 导出 VS Code Remote-SSH 配置（含端口转发）与开启报错容错/断连重抢
+.\start.cmd --export-ssh-config --ssh-forward-ports "6006, 8888, 7860:7860"
+.\start.cmd --auto-run-notebook --auto-run-file .\train.ipynb --auto-run-continue-on-error --auto-regrab
 ```
 
 完整 CLI 参数列表可通过 `.\start.cmd --help` 查看，常用扩展参数如下：
@@ -196,6 +221,8 @@ cd colab-auto
 | `--notebook-url URL` / `--no-bind-notebook` | 无 / 开启绑定 | 目标笔记本直连地址与禁用原生 `nbh` 绑定开关 |
 | `--authuser N` | 不指定 | Google 多账号浏览器索引（如 `0`、`1`） |
 | `--auto-run-notebook` / `--auto-run-mode` / `--auto-run-file` | 关闭 / `kernel` / 空 | 抢卡后自动运行笔记（`kernel` / `browser_script` / `both`） |
+| `--auto-run-continue-on-error` / `--auto-regrab` | 关闭 / 关闭 | 内核执行单单元报错时继续后续单元；保活确认会话已释放时自动重新抢卡 |
+| `--export-ssh-config [SESSION]` / `--ssh-forward-ports SPEC` | 无 / 空 | 输出可写入 `~/.ssh/config` 的 VS Code Remote-SSH 配置块（支持端口转发如 `6006, 8888`） |
 | `--no-anti-flag` / `--inter-gpu-delay` / `--max-backoff` / `--gpu-cooldown` / `--max-attempts-per-hour` | 开启 / `2.5` / `300` / `300` / `60` | `GrabPacer` 防风控节流守护全套参数 |
 | `--voice-notify` / `--voice-text TPL` / `--sound-mode` | 关闭 / 默认 / `chime` | 系统 TTS 语音播报与 `chime/beep/urgent` 提示音 |
 | `--warn-high-burn-rate` / `--low-ccu-warn CU` | 关闭 / `10.0` | 高功耗费率提示与 Compute Units 余额预警阈值 |
@@ -214,23 +241,24 @@ colab-auto/
 ├── colab_gpu_grabber.py          # 抢卡核心主脚本与 CLI 入口
 ├── colab_auto_gui.py             # 高 DPI Tkinter 四页签图形控制台
 ├── colab_auto_config.py          # 配置模型、策略预设、防风控预设与命名方案管理
-├── colab_auto_ops.py             # 健康探针、Runtime Proxy 保活、GPU 遥测、防空烧、真关机与自检
+├── colab_auto_ops.py             # Proxy 快路径、SSH 冷却、文件传输、历史导出、防空烧与真关机
 ├── colab_session_binder.py       # 原生笔记本 nbh 哈希绑定与 /api/sessions 预注册
 ├── colab_grab_guard.py           # 防风控节流 Pacer 与受控子进程管理
-├── colab_notebook_runner.py      # 内核直跑与浏览器自动运行辅助
-├── colab_ssh_helper.py           # SSH 诊断、Ed25519 生成、中文排障映射与 403 补丁包装
-├── colab_autorun.user.js         # Tampermonkey/Violentmonkey 自动运行与防断连脚本 (v1.2.0)
+├── colab_notebook_runner.py      # 内核直跑（含 GitHub/Gist/跳过标记）与浏览器自动运行辅助
+├── colab_ssh_helper.py           # SSH 诊断、Ed25519 生成、VS Code Remote-SSH 配置与 403 补丁
+├── colab_autorun.user.js         # Tampermonkey/Violentmonkey 自动运行与防断连脚本 (v1.3.0)
 ├── colab_auto_config.example.json# 全脱敏默认配置模板（可复制为 colab_auto_config.json 使用）
+├── CHANGELOG.md                  # 中文版本更新日志（v1.0.0 ~ v2.0.0）
 ├── gui.cmd / start.cmd / colab.cmd# Windows 启动与快捷 CLI 入口
 ├── pyproject.toml / uv.lock      # Python >= 3.12 与 google-colab-cli >= 0.8.0 依赖锁定
-└── .gitignore                    # 排除 .venv/、colab_auto_config.json、session_bindings.json、profiles/
+└── .gitignore                    # 排除 .venv/、colab_auto_config.json、session_bindings.json、session_notebook_states.json、profiles/
 ```
 
 ---
 
 ## 隐私与安全说明
 
-- **本地配置隔离**：实际使用的 `colab_auto_config.json`（含个人 Drive 链接、Webhook 密钥）、`profiles/*.json`、`session_bindings.json` 与 `.venv/` 均已写入 `.gitignore`；本工具日志及 `--doctor` 诊断也会自动对代理凭据和运行时 Token 做 `<REDACTED>` 脱敏处理。
+- **本地配置隔离**：实际使用的 `colab_auto_config.json`（含个人 Drive 链接、Webhook 密钥）、`profiles/*.json`、`session_bindings.json`、`session_notebook_states.json` 与 `.venv/` 均已写入 `.gitignore`；本工具日志及 `--doctor` 诊断也会自动对代理凭据和运行时 Token 做 `<REDACTED>` 脱敏处理。
 - **OAuth 凭据保管**：登录授权交由 `google-colab-cli` 保存在操作系统原生密钥库（Windows Credential Manager / Keyring）与本地 `~/.config/colab-cli/` 中，仓库本身不包含也不传输任何 OAuth Client Secret 或用户私钥。
 - **使用提醒**：切勿将包含真实 Webhook Key、Telegram Bot Token 或私人云盘链接的配置文件提交到公开仓库。
 
@@ -246,3 +274,7 @@ colab-auto/
   感谢在已有会话复用（`--reuse-existing`）、可重试错误云端核对、轮询抖动、CPU 保底申请、被动环境自检（`--doctor`）、硬件规格与余额预警（`--specs`）、命名配置方案、JSON 结构化输出以及抢卡后自动化流水线等方面的优秀设计与代码思路启发。
 - **`@lgyStoic`** — [`lgyStoic/colab-ultra`](https://github.com/lgyStoic/colab-ultra)
   感谢在释放会话云端二次核验真关机、孤儿会话 `[?]` 解绑、健康探针、内核重启、SSH 终端联动、`nvidia-smi` GPU 实时遥测、算力防空烧定时守护以及系统 TTS 语音播报等方面的宝贵设计理念启发。
+- **Google LLC / `colab-vscode`** — [`googlecolab/colab-vscode`](https://github.com/googlecolab/colab-vscode)（Apache-2.0 License）
+  感谢官方 VS Code 扩展在 Colab Remote-SSH 集成、端口转发与远程工作区开发体验方面的优秀思路启发。
+- **`colab-ssh` 开源项目**
+  感谢在 Colab 远程 SSH 隧道构建、本地端口转发以及便捷远程开发工作流方面的设计思路启发。

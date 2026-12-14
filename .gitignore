@@ -8,6 +8,7 @@ __pycache__/
 # Personal config, secrets, named profiles & runtime state (never commit)
 colab_auto_config.json
 session_bindings.json
+session_notebook_states.json
 profiles/
 *.log
 *.bak

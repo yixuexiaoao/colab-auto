@@ -10,6 +10,7 @@ from datetime import datetime
 import os
 from pathlib import Path
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -288,6 +289,47 @@ def _format_telemetry_brief(sample: ops.TelemetrySample) -> str:
     return " ".join(parts)
 
 
+_SESSION_TRACK_LIMIT = 32
+
+
+def _format_elapsed_duration(elapsed_sec: float) -> str:
+    total_sec = max(0, int(elapsed_sec))
+    if total_sec < 60:
+        return f"{total_sec}s"
+    minutes = total_sec // 60
+    if minutes < 60:
+        return f"{minutes}m"
+    hours = minutes // 60
+    rem_min = minutes % 60
+    return f"{hours}h {rem_min}m" if rem_min else f"{hours}h"
+
+
+def _parent_remote_path(raw_path: str) -> str:
+    clean = raw_path.strip()
+    if not clean or clean == "/":
+        return "/"
+    had_leading_slash = clean.startswith("/")
+    trimmed = clean.rstrip("/")
+    if not trimmed:
+        return "/"
+    if "/" not in trimmed.lstrip("/"):
+        return "/"
+    parent = trimmed.rsplit("/", 1)[0]
+    if not parent:
+        return "/"
+    return parent if had_leading_slash or parent.startswith("/") else parent
+
+
+def _join_remote_path(base_dir: str, name: str) -> str:
+    clean_name = name.strip().strip("/")
+    clean_base = base_dir.strip()
+    if not clean_name:
+        return clean_base or "/content"
+    if not clean_base or clean_base == "/":
+        return f"/{clean_name}"
+    return f"{clean_base.rstrip('/')}/{clean_name}"
+
+
 def _log_matches_filter(tag: str, filter_label: str) -> bool:
     if filter_label == "仅告警与错误":
         return tag in ("WARN", "ERROR")
@@ -431,19 +473,25 @@ class ColabAutoApp:
         self._saved_notebooks: list[str] = list(self.config.saved_notebooks)
 
         self._event_queue = _BoundedEventQueue(maxlen=MAX_QUEUED_EVENTS)
-        self._enqueue_lock = threading.Lock()
         self._after_ids: set[str] = set()
         self._clock_after_id: str | None = None
         self._poll_after_id: str | None = None
+        self._preview_after_id: str | None = None
+        self._auto_regrab_after_id: str | None = None
         self._closing = False
         self._suppress_ui_traces = False
 
         self._inflight_lock = threading.Lock()
         self._inflight_tasks: set[str] = set()
         self._open_dialogs: list[tk.Toplevel] = []
+        self._dialog_theme_updaters: dict[int, Callable[[dict[str, Any]], None]] = {}
+        self._file_dialogs: dict[int, dict[str, Any]] = {}
+        self._next_file_dialog_id = 0
         self._var_traces: list[tuple[tk.Variable, str]] = []
         self._op_stop_event = threading.Event()
         self._log_entries: deque[tuple[str, str]] = deque(maxlen=MAX_LOG_BUFFER_ENTRIES)
+        self._session_started_at: dict[str, datetime] = {}
+        self._session_hardware: dict[str, str] = {}
 
         self._grab_thread: threading.Thread | None = None
         self._stop_event: threading.Event | None = None
@@ -567,6 +615,28 @@ class ColabAutoApp:
         )
         self.auto_run_notebook_path_var = tk.StringVar(master=self.root, value="")
         self.auto_run_timeout_var = tk.StringVar(master=self.root, value="300")
+        self.auto_run_continue_on_error_var = tk.BooleanVar(
+            master=self.root, value=False
+        )
+        self.auto_run_debug_window_var = tk.BooleanVar(
+            master=self.root, value=True
+        )
+        self._debug_windows: dict[str, dict[str, Any]] = {}
+        self._active_autorun_session: str | None = None
+        self._nb_state_store_path: Path = nb_runner.default_session_nb_state_path(
+            self.config_path.parent
+        )
+        self._session_nb_states: dict[str, dict[str, Any]] = (
+            nb_runner.load_session_nb_states(self._nb_state_store_path)
+        )
+        self._dirty_nb_state_sessions: set[str] = set()
+        self._nb_state_flush_after_id: str | None = None
+        self._probed_nb_sessions: set[str] = set()
+        self.nb_status_badge_var = tk.StringVar(master=self.root, value="⚪ 未选会话")
+        self.nb_status_detail_var = tk.StringVar(
+            master=self.root, value="选中活跃会话即可查看笔记运行状态与外部公网 API"
+        )
+        self.nb_status_api_url: str = ""
 
         self.anti_flag_guard_var = tk.BooleanVar(master=self.root, value=True)
         self.inter_gpu_delay_var = tk.StringVar(master=self.root, value="2.5")
@@ -589,6 +659,9 @@ class ColabAutoApp:
         self.allow_orphan_unassign_var = tk.BooleanVar(master=self.root, value=True)
         self.enable_keep_alive_var = tk.BooleanVar(master=self.root, value=False)
         self.keep_alive_interval_min_var = tk.StringVar(master=self.root, value="15")
+        self.auto_regrab_on_disconnect_var = tk.BooleanVar(
+            master=self.root, value=False
+        )
         self.enable_idle_guard_var = tk.BooleanVar(master=self.root, value=False)
         self.idle_poll_interval_sec_var = tk.StringVar(master=self.root, value="60")
         self.idle_gpu_util_pct_var = tk.StringVar(master=self.root, value="5")
@@ -970,14 +1043,21 @@ class ColabAutoApp:
             text="浏览...",
             style="Small.TButton",
             command=self._browse_auto_run_notebook,
-            width=8,
-        ).grid(row=0, column=1)
+            width=7,
+        ).grid(row=0, column=1, padx=(0, 4))
+        ttk.Button(
+            path_row,
+            text="参数...",
+            style="Small.TButton",
+            command=self._open_notebook_params_dialog,
+            width=7,
+        ).grid(row=0, column=2)
 
         timeout_row = ttk.Frame(nb_card, style="Surface.TFrame")
         timeout_row.grid(row=9, column=0, columnspan=3, sticky="ew", pady=(0, 4))
         ttk.Label(
             timeout_row,
-            text="运行超时(秒):",
+            text="无输出超时(秒):",
             style="Surface.TLabel",
         ).pack(side="left", padx=(0, 6))
         ttk.Spinbox(
@@ -990,12 +1070,26 @@ class ColabAutoApp:
         ).pack(side="left", padx=(0, 8))
         ttk.Label(
             timeout_row,
-            text="支持本地 /content/ /drive/ 或 GitHub",
+            text="有实时进度自动续期 | 0=不限",
             style="Muted.TLabel",
         ).pack(side="left")
 
+        ttk.Checkbutton(
+            nb_card,
+            text="单单元报错时继续运行后续单元",
+            variable=self.auto_run_continue_on_error_var,
+            style="Surface.TCheckbutton",
+        ).grid(row=10, column=0, columnspan=3, sticky="w", pady=(0, 2))
+
+        ttk.Checkbutton(
+            nb_card,
+            text="抢卡成功/内核执行时弹出独立调试展示窗口（推荐）",
+            variable=self.auto_run_debug_window_var,
+            style="Surface.TCheckbutton",
+        ).grid(row=11, column=0, columnspan=3, sticky="w", pady=(0, 4))
+
         us_row = ttk.Frame(nb_card, style="Surface.TFrame")
-        us_row.grid(row=10, column=0, columnspan=3, sticky="ew", pady=(2, 4))
+        us_row.grid(row=12, column=0, columnspan=3, sticky="ew", pady=(2, 4))
         ttk.Button(
             us_row,
             text="复制油猴脚本",
@@ -1012,14 +1106,15 @@ class ColabAutoApp:
         ttk.Label(
             nb_card,
             text=(
-                "说明：Google Colab 网页端出于安全原因无原生 URL 自动运行参数；"
-                "私有 Google Drive 链接请选择「浏览器油猴脚本」(#colab_auto_run=1) "
-                "或填写本地 .ipynb / 挂载 Drive (/content/drive/...) 路径。"
+                "操作提示：\n"
+                "• 直接运行笔记（内核执行）：免开浏览器，实时在独立调试窗展示笔记参数与输出，支持单步勾选单元格调试；\n"
+                "• 打开笔记手动运行（网页端）：在浏览器打开 Colab 页面手动操作表单或查看 HTML 监控看板；\n"
+                "• 私有 Google Drive 链接请选「浏览器油猴脚本」或填写本地 .ipynb 路径。"
             ),
             style="Muted.TLabel",
             wraplength=390,
             justify="left",
-        ).grid(row=11, column=0, columnspan=3, sticky="w", pady=(2, 0))
+        ).grid(row=13, column=0, columnspan=3, sticky="w", pady=(2, 0))
 
         # 3. Anti-flag throttling & schedule polling
         sched_card = ttk.LabelFrame(
@@ -1585,13 +1680,20 @@ class ColabAutoApp:
 
         ttk.Checkbutton(
             ops_card,
+            text="保活确认会话已释放时自动重新抢卡",
+            variable=self.auto_regrab_on_disconnect_var,
+            style="Surface.TCheckbutton",
+        ).grid(row=4, column=0, columnspan=2, sticky="w", padx=(14, 0), pady=(0, 2))
+
+        ttk.Checkbutton(
+            ops_card,
             text="抢卡成功后自动开启防空烧监护",
             variable=self.enable_idle_guard_var,
             style="Surface.TCheckbutton",
-        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(4, 2))
+        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(4, 2))
 
         idle_params = ttk.Frame(ops_card, style="Surface.TFrame")
-        idle_params.grid(row=5, column=0, columnspan=2, sticky="ew", padx=(14, 0), pady=2)
+        idle_params.grid(row=6, column=0, columnspan=2, sticky="ew", padx=(14, 0), pady=2)
         idle_params.columnconfigure(1, weight=1)
         idle_params.columnconfigure(3, weight=1)
 
@@ -1660,7 +1762,7 @@ class ColabAutoApp:
             text="达到熔断时长后自动执行云端核验关机",
             variable=self.idle_auto_stop_var,
             style="Surface.TCheckbutton",
-        ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        ).grid(row=7, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
         # 2. Timeouts & CLI advanced options
         cli_adv_card = ttk.LabelFrame(
@@ -2118,16 +2220,59 @@ class ColabAutoApp:
             "<<TreeviewSelect>>", self._on_session_selection_changed
         )
 
-        # Selected session context bar
-        sel_bar = ttk.Frame(panel, style="SurfaceAlt.TFrame", padding=(8, 3))
+        # Selected session context bar + embedded Notebook Live Status strip
+        sel_bar = ttk.Frame(panel, style="SurfaceAlt.TFrame", padding=(8, 4))
         sel_bar.grid(row=2, column=0, sticky="ew", pady=(0, 5))
+
+        sel_top = ttk.Frame(sel_bar, style="SurfaceAlt.TFrame")
+        sel_top.pack(fill="x")
         ttk.Label(
-            sel_bar,
+            sel_top,
             textvariable=self.selected_session_var,
             style="SurfaceAltMuted.TLabel",
-            wraplength=410,
+            wraplength=310,
             justify="left",
         ).pack(side="left", fill="x", expand=True)
+        self.nb_status_badge_lbl = tk.Label(
+            sel_top,
+            textvariable=self.nb_status_badge_var,
+            bg="#475569",
+            fg="#ffffff",
+            font=("Microsoft YaHei UI", 8, "bold"),
+            padx=8,
+            pady=1,
+        )
+        self.nb_status_badge_lbl.pack(side="right", padx=(6, 0))
+
+        sel_nb = ttk.Frame(sel_bar, style="SurfaceAlt.TFrame")
+        sel_nb.pack(fill="x", pady=(3, 0))
+        ttk.Label(
+            sel_nb,
+            textvariable=self.nb_status_detail_var,
+            style="SurfaceAltMuted.TLabel",
+            wraplength=180,
+            justify="left",
+        ).pack(side="left", fill="x", expand=True)
+        ttk.Button(
+            sel_nb,
+            text="📋 笔记控制台",
+            style="Compact.TButton",
+            command=self.open_selected_kernel_debug_window,
+        ).pack(side="right", padx=(3, 0))
+        ttk.Button(
+            sel_nb,
+            text="🔄 查状态",
+            style="Compact.TButton",
+            command=self.probe_selected_notebook_state_action,
+        ).pack(side="right", padx=(3, 0))
+        self.copy_nb_api_btn = ttk.Button(
+            sel_nb,
+            text="📋 复制 API",
+            style="Compact.TButton",
+            command=self.copy_selected_notebook_api_url,
+            state="disabled",
+        )
+        self.copy_nb_api_btn.pack(side="right")
 
         # Semantic action row 1: Connect & Run
         tb_conn = ttk.Frame(panel, style="Surface.TFrame")
@@ -2137,13 +2282,13 @@ class ColabAutoApp:
         )
         ttk.Button(
             tb_conn,
-            text="浏览器打开",
+            text="🌐 网页打开",
             style="Compact.TButton",
             command=self.open_selected_session,
         ).pack(side="left", padx=(0, 3))
         ttk.Button(
             tb_conn,
-            text="运行笔记",
+            text="▶ 运行笔记",
             style="Compact.TButton",
             command=self.run_selected_notebook_action,
         ).pack(side="left", padx=(0, 3))
@@ -2168,7 +2313,7 @@ class ColabAutoApp:
 
         # Semantic action row 2: Ops & Guard
         tb_ops = ttk.Frame(panel, style="Surface.TFrame")
-        tb_ops.grid(row=4, column=0, sticky="ew", pady=(0, 6))
+        tb_ops.grid(row=4, column=0, sticky="ew", pady=(0, 4))
         ttk.Label(tb_ops, text="运维与监护:", style="Muted.TLabel").pack(
             side="left", padx=(0, 5)
         )
@@ -2205,9 +2350,34 @@ class ColabAutoApp:
             command=self.restart_selected_kernel,
         ).pack(side="left")
 
+        # Semantic action row 3: Workspace & Dev
+        tb_dev = ttk.Frame(panel, style="Surface.TFrame")
+        tb_dev.grid(row=5, column=0, sticky="ew", pady=(0, 6))
+        ttk.Label(tb_dev, text="工作区与开发:", style="Muted.TLabel").pack(
+            side="left", padx=(0, 5)
+        )
+        ttk.Button(
+            tb_dev,
+            text="文件传输",
+            style="Compact.TButton",
+            command=self.open_file_manager_dialog,
+        ).pack(side="left", padx=(0, 3))
+        ttk.Button(
+            tb_dev,
+            text="VS Code SSH",
+            style="Compact.TButton",
+            command=self.open_vscode_ssh_dialog,
+        ).pack(side="left", padx=(0, 3))
+        ttk.Button(
+            tb_dev,
+            text="导出历史",
+            style="Compact.TButton",
+            command=self.export_selected_session_log_action,
+        ).pack(side="left")
+
         # Bottom compact status bars
         usage_bar = ttk.Frame(panel, style="SurfaceAlt.TFrame", padding=(8, 3))
-        usage_bar.grid(row=5, column=0, sticky="ew", pady=(0, 3))
+        usage_bar.grid(row=6, column=0, sticky="ew", pady=(0, 3))
         ttk.Label(
             usage_bar,
             textvariable=self.usage_var,
@@ -2217,7 +2387,7 @@ class ColabAutoApp:
         ).pack(side="left", fill="x", expand=True)
 
         guard_bar = ttk.Frame(panel, style="SurfaceAlt.TFrame", padding=(8, 3))
-        guard_bar.grid(row=6, column=0, sticky="ew", pady=(0, 3))
+        guard_bar.grid(row=7, column=0, sticky="ew", pady=(0, 3))
         ttk.Label(
             guard_bar,
             textvariable=self.guard_status_var,
@@ -2227,7 +2397,7 @@ class ColabAutoApp:
         ).pack(side="left", fill="x", expand=True)
 
         monitor_bar = ttk.Frame(panel, style="SurfaceAlt.TFrame", padding=(8, 3))
-        monitor_bar.grid(row=7, column=0, sticky="ew")
+        monitor_bar.grid(row=8, column=0, sticky="ew")
         ttk.Label(
             monitor_bar,
             textvariable=self.monitor_status_var,
@@ -2342,6 +2512,8 @@ class ColabAutoApp:
             self.auto_run_mode_label_var,
             self.auto_run_notebook_path_var,
             self.auto_run_timeout_var,
+            self.auto_run_continue_on_error_var,
+            self.auto_run_debug_window_var,
             self.anti_flag_guard_var,
             self.inter_gpu_delay_var,
             self.adaptive_backoff_var,
@@ -2357,6 +2529,7 @@ class ColabAutoApp:
             self.allow_orphan_unassign_var,
             self.enable_keep_alive_var,
             self.keep_alive_interval_min_var,
+            self.auto_regrab_on_disconnect_var,
             self.enable_idle_guard_var,
             self.idle_poll_interval_sec_var,
             self.idle_gpu_util_pct_var,
@@ -2436,18 +2609,41 @@ class ColabAutoApp:
             )
         )
 
+    def _cancel_cli_preview_refresh(self) -> None:
+        aid = self._preview_after_id
+        if aid is not None:
+            self._preview_after_id = None
+            self._after_ids.discard(aid)
+            try:
+                self.root.after_cancel(aid)
+            except tk.TclError:
+                pass
+
+    def _schedule_cli_preview_refresh(self) -> None:
+        if self._closing:
+            return
+        self._cancel_cli_preview_refresh()
+
+        def _run_debounced() -> None:
+            self._preview_after_id = None
+            if self._closing:
+                return
+            self._refresh_rhythm_estimate()
+            self._refresh_guard_status_idle()
+            self._refresh_cli_preview()
+
+        self._preview_after_id = self._schedule_after(80, _run_debounced)
+
     def _on_ui_var_changed(self, *_args: object) -> None:
         if self._suppress_ui_traces or self._closing:
             return
         self._refresh_order_preview()
-        self._refresh_rhythm_estimate()
-        self._refresh_guard_status_idle()
-        self._refresh_cli_preview()
         if not self._is_grabbing:
             parsed_target = _parse_int_or_invalid(self.target_count_var.get(), 0)
             if parsed_target >= 1:
                 self._target_count = parsed_target
                 self._refresh_stats_label()
+        self._schedule_cli_preview_refresh()
 
     def _on_log_font_var_changed(self, *_args: object) -> None:
         if self._suppress_ui_traces or self._closing:
@@ -2746,6 +2942,15 @@ class ColabAutoApp:
             auto_run_timeout=_parse_float_or_invalid(
                 self.auto_run_timeout_var.get(), -1.0
             ),
+            auto_run_continue_on_error=bool(
+                self.auto_run_continue_on_error_var.get()
+            ),
+            auto_run_debug_window=bool(
+                self.auto_run_debug_window_var.get()
+            ),
+            auto_regrab_on_disconnect=bool(
+                self.auto_regrab_on_disconnect_var.get()
+            ),
             anti_flag_guard=bool(self.anti_flag_guard_var.get()),
             inter_gpu_delay_sec=_parse_float_or_invalid(
                 self.inter_gpu_delay_var.get(), -1.0
@@ -2829,6 +3034,10 @@ class ColabAutoApp:
             )
             self.auto_run_notebook_path_var.set(cleaned.auto_run_notebook_path)
             self.auto_run_timeout_var.set(f"{cleaned.auto_run_timeout:g}")
+            self.auto_run_continue_on_error_var.set(
+                cleaned.auto_run_continue_on_error
+            )
+            self.auto_run_debug_window_var.set(cleaned.auto_run_debug_window)
 
             self.anti_flag_guard_var.set(cleaned.anti_flag_guard)
             self.inter_gpu_delay_var.set(f"{cleaned.inter_gpu_delay_sec:g}")
@@ -2847,6 +3056,9 @@ class ColabAutoApp:
             self.allow_orphan_unassign_var.set(cleaned.allow_orphan_unassign)
             self.enable_keep_alive_var.set(cleaned.enable_keep_alive)
             self.keep_alive_interval_min_var.set(f"{cleaned.keep_alive_interval_min:g}")
+            self.auto_regrab_on_disconnect_var.set(
+                cleaned.auto_regrab_on_disconnect
+            )
             self.enable_idle_guard_var.set(cleaned.enable_idle_guard)
             self.idle_poll_interval_sec_var.set(f"{cleaned.idle_poll_interval_sec:g}")
             self.idle_gpu_util_pct_var.set(f"{cleaned.idle_gpu_util_pct:g}")
@@ -2880,6 +3092,7 @@ class ColabAutoApp:
         finally:
             self._suppress_ui_traces = False
 
+        self._cancel_cli_preview_refresh()
         self._refresh_priority_listbox()
         self._refresh_order_preview()
         self._refresh_rhythm_estimate()
@@ -3295,6 +3508,180 @@ class ColabAutoApp:
         if path:
             self.auto_run_notebook_path_var.set(path)
 
+    def _open_notebook_params_dialog(self) -> None:
+        """Inspect and edit `# @param` form fields of the selected local `.ipynb` notebook."""
+        raw_path = nb_runner._strip_path_quotes(self.auto_run_notebook_path_var.get())
+        if not raw_path or not raw_path.lower().endswith(".ipynb"):
+            messagebox.showinfo(
+                "笔记本参数",
+                "请先在「本地/云端笔记路径」中选择一个本地 .ipynb 笔记本文件。",
+                parent=self.root,
+            )
+            return
+        nb_path = Path(raw_path)
+        if not nb_path.is_file():
+            self.append_log(
+                "ERROR",
+                f"[{_format_bjt_clock(self._clock())} BJT] [AutoRun] 找不到本地笔记本文件：{nb_path}",
+            )
+            return
+
+        plans = nb_runner.inspect_ipynb_plan(nb_path)
+        runnable_params = [pf for c in plans if not c.skipped for pf in c.params]
+        all_params = [pf for c in plans for pf in c.params]
+        if not all_params:
+            messagebox.showinfo(
+                "笔记本参数",
+                f"该笔记本（{nb_path.name}）中未检测到 # @param 表单参数。",
+                parent=self.root,
+            )
+            return
+
+        dlg = tk.Toplevel(self.root)
+        self._register_dialog(dlg)
+        dlg.title(f"笔记参数配置 - {nb_path.name}")
+        dlg.transient(self.root)
+        dlg.geometry("760x560")
+        dlg.minsize(640, 420)
+
+        header = ttk.Frame(dlg, padding=(12, 10, 12, 6))
+        header.pack(fill="x")
+        run_cnt = sum(1 for c in plans if not c.skipped)
+        skip_cnt = sum(1 for c in plans if c.skipped)
+        ttk.Label(
+            header,
+            text=(
+                f"文件: {nb_path.name}  |  内核自动运行: {run_cnt} 个单元"
+                + (f"，自动跳过 {skip_cnt} 个可选/监控单元" if skip_cnt else "")
+                + f"  |  可配置参数: {len(runnable_params)} 项"
+            ),
+        ).pack(anchor="w")
+
+        container = ttk.Frame(dlg, padding=(12, 4, 12, 4))
+        container.pack(fill="both", expand=True)
+        canvas = tk.Canvas(container, highlightthickness=0)
+        vsb = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
+        inner = ttk.Frame(canvas)
+        inner.bind(
+            "<Configure>",
+            lambda _e: canvas.configure(scrollregion=canvas.bbox("all")),
+        )
+        canvas_win = canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.bind(
+            "<Configure>",
+            lambda e: canvas.itemconfigure(canvas_win, width=e.width),
+        )
+        canvas.configure(yscrollcommand=vsb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        def _on_mousewheel(event: Any) -> None:
+            delta = int(-1 * (event.delta / 120)) if getattr(event, "delta", 0) else 0
+            if delta:
+                try:
+                    canvas.yview_scroll(delta, "units")
+                except tk.TclError:
+                    pass
+
+        canvas.bind("<Enter>", lambda _e: canvas.bind_all("<MouseWheel>", _on_mousewheel))
+        canvas.bind("<Leave>", lambda _e: canvas.unbind_all("<MouseWheel>"))
+
+        def _on_params_dlg_destroy(event: Any) -> None:
+            if getattr(event, "widget", None) is dlg:
+                try:
+                    canvas.unbind_all("<MouseWheel>")
+                except tk.TclError:
+                    pass
+
+        dlg.bind("<Destroy>", _on_params_dlg_destroy, add="+")
+
+        var_bindings: list[tuple[nb_runner.NotebookParamField, tk.Variable]] = []
+        row_idx = 0
+        for cell_plan in plans:
+            if cell_plan.skipped:
+                ttk.Label(
+                    inner,
+                    text=f"⏭ 已标记自动跳过 · 单元 {cell_plan.cell_index}: {cell_plan.title}",
+                    foreground="#64748b",
+                ).grid(row=row_idx, column=0, columnspan=2, sticky="w", pady=(8, 2))
+                row_idx += 1
+                continue
+            ttk.Label(
+                inner,
+                text=f"▶ 自动执行 · 单元 {cell_plan.cell_index}: {cell_plan.title}",
+                font=("Microsoft YaHei UI", 9, "bold"),
+            ).grid(row=row_idx, column=0, columnspan=2, sticky="w", pady=(8, 4))
+            row_idx += 1
+            inner.columnconfigure(1, weight=1)
+            for pf in cell_plan.params:
+                lbl_text = pf.name
+                ttk.Label(inner, text=lbl_text, width=24, anchor="w").grid(
+                    row=row_idx, column=0, sticky="w", padx=(6, 8), pady=3
+                )
+                if pf.kind == "boolean":
+                    v: tk.Variable = tk.BooleanVar(value=bool(pf.value))
+                    cb = ttk.Checkbutton(inner, text=pf.comment or "启用", variable=v)
+                    cb.grid(row=row_idx, column=1, sticky="w", pady=3)
+                elif pf.kind in ("dropdown", "combo") and pf.options:
+                    v = tk.StringVar(value=str(pf.value))
+                    combo = ttk.Combobox(
+                        inner,
+                        textvariable=v,
+                        values=[str(o) for o in pf.options],
+                        state="normal" if pf.kind == "combo" else "readonly",
+                    )
+                    combo.grid(row=row_idx, column=1, sticky="ew", pady=3)
+                else:
+                    v = tk.StringVar(value=str(pf.value))
+                    entry = ttk.Entry(inner, textvariable=v, show="*" if pf.is_secret else "")
+                    entry.grid(row=row_idx, column=1, sticky="ew", pady=3)
+                var_bindings.append((pf, v))
+                row_idx += 1
+                if pf.comment and pf.kind != "boolean":
+                    ttk.Label(inner, text=pf.comment, foreground="#64748b", wraplength=520).grid(
+                        row=row_idx, column=1, sticky="w", pady=(0, 3)
+                    )
+                    row_idx += 1
+
+        def _collect_and_save(run_after: bool) -> None:
+            updates: dict[tuple[int, str], Any] = {}
+            for pf, var in var_bindings:
+                if pf.kind == "boolean":
+                    updates[(pf.cell_index, pf.name)] = bool(var.get())
+                elif pf.is_raw:
+                    raw_s = str(var.get()).strip()
+                    try:
+                        updates[(pf.cell_index, pf.name)] = int(raw_s)
+                    except ValueError:
+                        try:
+                            updates[(pf.cell_index, pf.name)] = float(raw_s)
+                        except ValueError:
+                            updates[(pf.cell_index, pf.name)] = raw_s
+                else:
+                    updates[(pf.cell_index, pf.name)] = str(var.get())
+            try:
+                cnt = nb_runner.save_ipynb_param_updates(nb_path, updates)
+            except Exception as exc:
+                self.append_log(
+                    "ERROR",
+                    f"[{_format_bjt_clock(self._clock())} BJT] [AutoRun] 写入笔记本参数失败：{exc}",
+                )
+                return
+            self.append_log(
+                "SUCCESS",
+                f"[{_format_bjt_clock(self._clock())} BJT] [AutoRun] 已保存 {cnt} 项参数配置至 {nb_path.name}。",
+            )
+            dlg.destroy()
+            if run_after:
+                self.run_selected_notebook_action()
+
+        footer = ttk.Frame(dlg, padding=(12, 8, 12, 12))
+        footer.pack(fill="x")
+        ttk.Button(footer, text="保存并立即运行", command=lambda: _collect_and_save(True)).pack(side="right", padx=(6, 0))
+        ttk.Button(footer, text="保存至笔记本", command=lambda: _collect_and_save(False)).pack(side="right", padx=(6, 0))
+        ttk.Button(footer, text="取消", command=dlg.destroy).pack(side="right")
+        dlg.grab_set()
+
     def copy_autorun_userscript_action(self) -> bool:
         """Copy the Tampermonkey/Violentmonkey auto-run userscript to clipboard."""
         script = nb_runner.build_colab_autorun_userscript()
@@ -3450,6 +3837,12 @@ class ColabAutoApp:
         )
 
         self._apply_status_pill(self._current_state)
+
+        for updater in list(self._dialog_theme_updaters.values()):
+            try:
+                updater(palette)
+            except tk.TclError:
+                pass
 
     def _configure_ttk_styles(self, p: dict[str, Any]) -> None:
         s = self.style
@@ -3860,7 +4253,66 @@ class ColabAutoApp:
         except tk.TclError:
             pass
 
-    def append_log(self, level: str, text: str) -> None:
+    def _record_nb_log_line(
+        self, session_name: str, level: str, text: str
+    ) -> None:
+        """Update in-memory notebook state per line and debounce disk flush (1 s)."""
+        sess = (session_name or "").strip()
+        if not sess or sess == "?":
+            return
+        prev = self._session_nb_states.get(sess) or {}
+        prev_sig = (
+            prev.get("status"),
+            prev.get("status_text"),
+            prev.get("public_url"),
+        )
+        updated = nb_runner.apply_session_nb_log_line(prev, level, text)
+        self._session_nb_states[sess] = updated
+        new_sig = (
+            updated.get("status"),
+            updated.get("status_text"),
+            updated.get("public_url"),
+        )
+        if new_sig != prev_sig:
+            self._refresh_notebook_status_strip()
+        self._dirty_nb_state_sessions.add(sess)
+        if not self._closing and self._nb_state_flush_after_id is None:
+            self._nb_state_flush_after_id = self._schedule_after(
+                1000, self._flush_dirty_nb_states
+            )
+
+    def _flush_dirty_nb_states(self) -> None:
+        """Persist dirty in-memory session notebook states atomically."""
+        if self._nb_state_flush_after_id is not None:
+            try:
+                self.root.after_cancel(self._nb_state_flush_after_id)
+            except tk.TclError:
+                pass
+            self._after_ids.discard(self._nb_state_flush_after_id)
+            self._nb_state_flush_after_id = None
+        if not self._dirty_nb_state_sessions:
+            return
+        dirty = list(self._dirty_nb_state_sessions)
+        self._dirty_nb_state_sessions.clear()
+        for sess in dirty:
+            st = self._session_nb_states.get(sess)
+            if not st:
+                continue
+            saved = nb_runner.save_session_nb_state(
+                sess,
+                st,
+                store_path=self._nb_state_store_path,
+            )
+            if saved and not self._closing:
+                self._session_nb_states[sess] = saved
+
+    def append_log(
+        self,
+        level: str,
+        text: str,
+        *,
+        _mirror_debug: bool = True,
+    ) -> None:
         """Append a styled log line to `self.log_text` (must run on main thread)."""
         if self._closing:
             return
@@ -3874,19 +4326,27 @@ class ColabAutoApp:
         for subline in sublines:
             self._log_entries.append((tag, subline))
 
-        if not _log_matches_filter(tag, self.log_filter_var.get()):
-            return
+        if _log_matches_filter(tag, self.log_filter_var.get()):
+            try:
+                self.log_text.configure(state="normal")
+                for subline in sublines:
+                    self._insert_log_subline(tag, subline)
+                self.log_text.configure(state="disabled")
+                self._trim_log_lines()
+                if self.auto_scroll_log_var.get():
+                    self.log_text.see(tk.END)
+            except tk.TclError:
+                pass
 
-        try:
-            self.log_text.configure(state="normal")
-            for subline in sublines:
-                self._insert_log_subline(tag, subline)
-            self.log_text.configure(state="disabled")
-            self._trim_log_lines()
-            if self.auto_scroll_log_var.get():
-                self.log_text.see(tk.END)
-        except tk.TclError:
-            pass
+        # 将内核自动运行日志持久保存并同步镜像至主界面状态条与独立调试展示窗口
+        if _mirror_debug and ("[AutoRun]" in text or "[Kernel]" in text):
+            target_sess = self._active_autorun_session
+            if not target_sess and len(self._debug_windows) == 1:
+                target_sess = next(iter(self._debug_windows.keys()))
+            if target_sess:
+                self._record_nb_log_line(target_sess, tag, text)
+                if target_sess in self._debug_windows:
+                    self._append_debug_window_line(target_sess, tag, text)
 
     def clear_logs(self) -> None:
         self._log_entries.clear()
@@ -3976,23 +4436,35 @@ class ColabAutoApp:
         self.start_stop_btn.configure(text="■ 停止抢卡", style="Danger.TButton")
         self.dry_run_btn.configure(state="disabled")
 
-        if (
-            cfg.auto_run_notebook
-            and cfg.auto_run_mode == "kernel"
-            and not cfg.auto_run_notebook_path.strip()
-            and cfg.notebook_url
-            and nb_runner._extract_drive_file_id(cfg.notebook_url)
-        ):
-            hint_action = (
-                "已开启浏览器打开，抢卡后将自动附加 #colab_auto_run=1 交由浏览器油猴脚本触发运行；"
-                if cfg.open_browser
-                else "当前未开启浏览器打开且未填写本地/云端路径，私有 Drive 笔记本将无法由内核直链下载；"
+        if cfg.auto_run_notebook and cfg.auto_run_mode in ("kernel", "both"):
+            _drive_target_url, drive_target_id = nb_runner.resolve_effective_drive_target(
+                cfg.auto_run_notebook_path, cfg.notebook_url
             )
-            self.append_log(
-                "INFO",
-                f"[{_format_bjt_clock(self._clock())} BJT] [AutoRun] 提示：目标链接为 Google Drive，且当前「运行方式」为「内核直接执行」（路径为空）。{hint_action}"
-                "建议在界面中选择「浏览器油猴脚本」模式，或填写本地 .ipynb 路径 / /content/drive/... 路径。",
-            )
+            if drive_target_id:
+                path_has_drive = bool(
+                    cfg.auto_run_notebook_path.strip()
+                    and nb_runner._strip_path_quotes(cfg.auto_run_notebook_path)
+                    .lower()
+                    .startswith(("http://", "https://"))
+                )
+                src_hint = (
+                    "「本地/云端笔记路径」中填写了 Google Drive 链接"
+                    if path_has_drive
+                    else "目标链接为 Google Drive（路径为空）"
+                )
+                mode_label = cfg_mod.AUTO_RUN_MODE_LABELS.get(
+                    cfg.auto_run_mode, cfg.auto_run_mode
+                )
+                hint_action = (
+                    "已开启浏览器打开，抢卡后将自动附加 #colab_auto_run=1 交由浏览器油猴脚本触发运行（请确认浏览器已安装 colab_autorun.user.js）；"
+                    if cfg.open_browser
+                    else "当前未开启浏览器打开且私有 Drive 受 drive.file 策略限制，将无法由内核直链下载；"
+                )
+                self.append_log(
+                    "INFO",
+                    f"[{_format_bjt_clock(self._clock())} BJT] [AutoRun] 提示：{src_hint}，且当前「运行方式」为「{mode_label}」。{hint_action}"
+                    "如需纯内核免插件执行，建议选择本地 .ipynb 文件或开启挂载 Drive 后填写 /content/drive/... 路径，或切换为「浏览器油猴脚本」模式。",
+                )
 
         stop_evt = self._stop_event
 
@@ -4046,6 +4518,7 @@ class ColabAutoApp:
                     auto_run_mode=cfg.auto_run_mode,
                     auto_run_notebook_path=cfg.auto_run_notebook_path,
                     auto_run_timeout=cfg.auto_run_timeout,
+                    auto_run_continue_on_error=cfg.auto_run_continue_on_error,
                     webhook_url=cfg.webhook_url if cfg.enable_webhook else None,
                     webhook_provider=cfg.webhook_provider,
                     telegram_chat_id=cfg.telegram_chat_id or None,
@@ -4174,10 +4647,85 @@ class ColabAutoApp:
         fn()
         return True
 
+    def _record_session_observation(
+        self,
+        session_name: str,
+        hardware: str = "",
+        *,
+        observed_at: datetime | None = None,
+    ) -> None:
+        clean_name = session_name.strip() if isinstance(session_name, str) else ""
+        if not clean_name or clean_name == "?":
+            return
+        if clean_name not in self._session_started_at:
+            while len(self._session_started_at) >= _SESSION_TRACK_LIMIT:
+                oldest_key = next(iter(self._session_started_at))
+                self._session_started_at.pop(oldest_key, None)
+                self._session_hardware.pop(oldest_key, None)
+            ts = observed_at if observed_at is not None else self._clock()
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=grabber.BJT)
+            self._session_started_at[clean_name] = ts
+
+        clean_hw = hardware.strip().upper() if isinstance(hardware, str) else ""
+        if clean_hw:
+            if (
+                clean_name not in self._session_hardware
+                and len(self._session_hardware) >= _SESSION_TRACK_LIMIT
+            ):
+                oldest_hw_key = next(iter(self._session_hardware))
+                self._session_hardware.pop(oldest_hw_key, None)
+            self._session_hardware[clean_name] = clean_hw
+
+    def _effective_session_hardware(self, session: grabber.SessionInfo) -> str:
+        hw = session.hardware.strip().upper() if isinstance(session.hardware, str) else ""
+        shape = session.shape.strip().upper() if isinstance(session.shape, str) else ""
+        if hw == "CPU" and "HIGH" in shape:
+            return "CPU-HIGH"
+        return hw
+
+    def _format_active_session_usage_estimate(self) -> str:
+        target_name = ""
+        hw = ""
+        sel = self._get_selected_session()
+        if sel is not None and sel.name and sel.name != "?":
+            target_name = sel.name
+            hw = self._effective_session_hardware(sel) or self._session_hardware.get(
+                sel.name, ""
+            )
+        elif self._keep_alive_session:
+            target_name = self._keep_alive_session
+            hw = self._session_hardware.get(target_name, "")
+        elif self._idle_guard_session:
+            target_name = self._idle_guard_session
+            hw = self._session_hardware.get(target_name, "")
+        elif len(self._sessions) == 1 and self._sessions[0].name and self._sessions[0].name != "?":
+            target_name = self._sessions[0].name
+            hw = self._effective_session_hardware(
+                self._sessions[0]
+            ) or self._session_hardware.get(target_name, "")
+
+        if not target_name or target_name not in self._session_started_at:
+            return ""
+        started_at = self._session_started_at[target_name]
+        now = self._clock()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=grabber.BJT)
+        elapsed_sec = max(0.0, (now - started_at).total_seconds())
+        dur_text = _format_elapsed_duration(elapsed_sec)
+        spec = ops.get_hardware_spec(hw) if hw else None
+        if spec is not None and spec.est_cu_per_hour > 0:
+            est_cu = (elapsed_sec / 3600.0) * spec.est_cu_per_hour
+            return f"已运行 {dur_text} · 约 {est_cu:.2f} CU"
+        return f"已运行 {dur_text}"
+
     def _refresh_monitor_status_label(self) -> None:
         parts = [self._keep_alive_status_text, self._idle_guard_status_text]
         if self._last_telemetry_text:
             parts.append(f"遥测: {self._last_telemetry_text}")
+        usage_est = self._format_active_session_usage_estimate()
+        if usage_est:
+            parts.append(usage_est)
         self.monitor_status_var.set("监护状态: " + " | ".join(parts))
 
     def run_doctor_check(self) -> None:
@@ -4343,7 +4891,11 @@ class ColabAutoApp:
 
         def _task() -> None:
             ok, sessions, err = grabber.fetch_active_sessions(
-                resolved_bin, env, opts, runner=self._runner
+                resolved_bin,
+                env,
+                opts,
+                runner=self._runner,
+                stop_event=self._op_stop_event,
             )
             self._enqueue_event(("sessions_result", (ok, sessions, err)))
 
@@ -4363,10 +4915,142 @@ class ColabAutoApp:
                 f"当前选中: [?] {session.endpoint} ({session.hardware or '-'})"
             )
 
+    def _refresh_notebook_status_strip(self) -> None:
+        """Update the main-window embedded Notebook Status Strip for the currently selected session."""
+        session = self._get_selected_session()
+        if session is None or not session.name or session.name == "?":
+            self.nb_status_badge_var.set("⚪ 未选会话")
+            self.nb_status_detail_var.set("选中活跃会话即可查看笔记运行状态与外部公网 API")
+            self.nb_status_api_url = ""
+            try:
+                self.nb_status_badge_lbl.configure(bg="#475569")
+                self.copy_nb_api_btn.configure(state="disabled")
+            except tk.TclError:
+                pass
+            return
+
+        st = self._session_nb_states.get(session.name) or {}
+        status_code = str(st.get("status") or "idle")
+        status_text = str(st.get("status_text") or "⚪ 尚未探测/未运行")
+        pub_url = str(st.get("public_url") or "").strip()
+        preset_id = str(st.get("preset_id") or "").strip()
+        drafting = str(st.get("drafting") or "").strip()
+        gpu_txt = str(st.get("gpu") or "").strip()
+
+        bg_map = {
+            "ready": "#059669",
+            "running": "#d97706",
+            "error": "#dc2626",
+            "stopped": "#64748b",
+            "idle": "#475569",
+        }
+        badge_bg = bg_map.get(status_code, "#475569")
+
+        parts: list[str] = []
+        if pub_url:
+            parts.append(f"API: {pub_url}")
+        if preset_id:
+            parts.append(f"模板: {preset_id}")
+        if drafting:
+            parts.append(f"投机: {drafting}")
+        if gpu_txt and not pub_url:
+            parts.append(gpu_txt)
+        if not parts:
+            parts.append("点击「🔄 查状态」探活远端状态，或点「📋 笔记控制台」查看/运行")
+
+        self.nb_status_badge_var.set(status_text)
+        self.nb_status_detail_var.set("📓 " + " | ".join(parts))
+        self.nb_status_api_url = pub_url
+        try:
+            self.nb_status_badge_lbl.configure(bg=badge_bg)
+            self.copy_nb_api_btn.configure(state="normal" if pub_url else "disabled")
+        except tk.TclError:
+            pass
+
+    def copy_selected_notebook_api_url(self) -> bool:
+        if not self.nb_status_api_url:
+            return False
+        ok = self.copy_text_to_clipboard(self.nb_status_api_url)
+        if ok:
+            self.append_log(
+                "SUCCESS",
+                f"[{_format_bjt_clock(self._clock())} BJT] 已复制外部公网 API 地址: {self.nb_status_api_url}",
+            )
+        return ok
+
+    def probe_selected_notebook_state_action(self, *, quiet: bool = False) -> bool:
+        session = self._get_selected_session()
+        if session is None or not session.name or session.name == "?":
+            if not quiet:
+                self.append_log(
+                    "WARN",
+                    f"[{_format_bjt_clock(self._clock())} BJT] 请先在会话列表中选择一个活跃会话。",
+                )
+            return False
+        self._trigger_remote_notebook_probe(session.name, quiet=quiet)
+        return True
+
+    def _trigger_remote_notebook_probe(self, session_name: str, *, quiet: bool = False) -> None:
+        sess_key = (session_name or "").strip()
+        if not sess_key or sess_key == "?" or self._closing:
+            return
+        resolved_bin, env, opts = self._resolve_effective_bin()
+        if resolved_bin is None:
+            return
+        self._probed_nb_sessions.add(sess_key)
+        if not quiet:
+            self.nb_status_badge_var.set("🔄 探活中...")
+            try:
+                self.nb_status_badge_lbl.configure(bg="#2563eb")
+            except tk.TclError:
+                pass
+        if sess_key in self._debug_windows and not quiet:
+            self._append_debug_window_line(
+                sess_key, "INFO", f"[{_format_bjt_clock(self._clock())} BJT] 🔄 正在探活会话 {sess_key} 的远端内核与服务状态..."
+            )
+
+        def _probe_worker() -> None:
+            try:
+                snap = nb_runner.probe_session_notebook_state(
+                    resolved_bin,
+                    sess_key,
+                    env,
+                    opts,
+                    store_path=self._nb_state_store_path,
+                    include_cli_history=True,
+                    runner=self._runner,
+                    stop_event=self._op_stop_event,
+                )
+            except Exception as exc:
+                snap = {
+                    "session_name": sess_key,
+                    "status": "idle",
+                    "status_text": "⚠️ 探活失败",
+                    "detail": str(exc),
+                }
+            self._enqueue_event(("nb_probe_result", (sess_key, snap, quiet)))
+
+        self._run_io_task(
+            _probe_worker,
+            name=f"colab-nb-probe-{sess_key}",
+            task_key=f"nb_probe_{sess_key}",
+        )
+
     def _on_session_selection_changed(
         self, _event: tk.Event[Any] | None = None
     ) -> None:
         self._refresh_selected_session_banner()
+        self._refresh_monitor_status_label()
+        self._refresh_notebook_status_strip()
+        session = self._get_selected_session()
+        if (
+            session is not None
+            and session.name
+            and session.name != "?"
+            and session.name not in self._probed_nb_sessions
+            and self._runner is subprocess.run
+        ):
+            self._trigger_remote_notebook_probe(session.name, quiet=True)
 
     def _update_sessions_table(
         self, sessions: list[grabber.SessionInfo]
@@ -4375,6 +5059,10 @@ class ColabAutoApp:
         prev_key = (prev.name, prev.endpoint) if prev is not None else None
         prev_ep = prev.endpoint if prev is not None else ""
         self._sessions = list(sessions)
+        for item in self._sessions:
+            self._record_session_observation(
+                item.name, self._effective_session_hardware(item)
+            )
         try:
             for item_id in self.sessions_tree.get_children():
                 self.sessions_tree.delete(item_id)
@@ -4406,6 +5094,7 @@ class ColabAutoApp:
         except tk.TclError:
             pass
         self._refresh_selected_session_banner()
+        self._refresh_monitor_status_label()
 
     def _get_selected_session(self) -> grabber.SessionInfo | None:
         try:
@@ -4727,6 +5416,612 @@ class ColabAutoApp:
         threading.Thread(target=_task, name="colab-copy-url", daemon=True).start()
         return True
 
+    def open_selected_kernel_debug_window(self) -> bool:
+        """Open the dedicated Kernel Debug & Output Console window for the selected session."""
+        session = self._get_selected_session()
+        if session is None:
+            self.append_log(
+                "WARN",
+                f"[{_format_bjt_clock(self._clock())} BJT] 请先在会话列表中选择一个活跃会话后再打开内核调试窗口。",
+            )
+            return False
+        self.open_kernel_debug_window(session.name, session_obj=session)
+        return True
+
+    def _set_debug_window_status(self, session_name: str, text: str, bg: str) -> None:
+        entry = self._debug_windows.get(session_name)
+        if not entry:
+            return
+        win = entry.get("win")
+        lbl = entry.get("status_lbl")
+        if win is None or lbl is None:
+            return
+        try:
+            if win.winfo_exists():
+                lbl.configure(text=text, bg=bg)
+        except tk.TclError:
+            pass
+
+    def _append_debug_window_line(self, session_name: str, tag: str, line: str) -> None:
+        entry = self._debug_windows.get(session_name)
+        if not entry:
+            return
+        win = entry.get("win")
+        txt = entry.get("log_text")
+        if win is None or txt is None:
+            return
+        try:
+            if not win.winfo_exists():
+                self._debug_windows.pop(session_name, None)
+                return
+            t_tag = tag.upper() if isinstance(tag, str) else "INFO"
+            if t_tag not in ("INFO", "SUCCESS", "WARN", "ERROR"):
+                t_tag = "INFO"
+            # 自动探测外部公网 trycloudflare 地址并填入顶部快捷栏
+            m_url = nb_runner._PUBLIC_URL_RE.search(line)
+            if m_url:
+                base_u = m_url.group(0).rstrip("/")
+                openai_u = base_u if base_u.endswith("/v1") else f"{base_u}/v1"
+                url_var = entry.get("public_url_var")
+                if url_var is not None:
+                    url_var.set(openai_u)
+                t_tag = "URL"
+            # 自动同步抢卡后后台自动运行的完成/失败状态胶囊与运行状态
+            if "笔记自动运行完成" in line or "本地 .ipynb 执行成功" in line:
+                entry["running"] = False
+                entry["post_grab_auto"] = False
+                self._set_debug_window_status(session_name, "✅ 执行完成", "#059669")
+            elif "笔记自动运行未成功" in line or "本地 .ipynb 执行失败" in line or "自动执行笔记本超时" in line:
+                entry["running"] = False
+                entry["post_grab_auto"] = False
+                self._set_debug_window_status(session_name, "❌ 执行未成功", "#dc2626")
+            elif "正在隔离临时副本并执行" in line or "[colab] Executing cell" in line:
+                self._set_debug_window_status(session_name, "⚡ 内核执行中...", "#d97706")
+
+            lines_to_add = line.splitlines() or [""]
+            txt.configure(state="normal")
+            for sub in lines_to_add:
+                txt.insert(tk.END, sub + "\n", (t_tag,))
+            line_count = int(entry.get("line_count", 0)) + len(lines_to_add)
+            if line_count > 5000:
+                excess = line_count - 5000
+                txt.delete("1.0", f"{excess + 1}.0")
+                line_count = 5000
+            entry["line_count"] = line_count
+            txt.configure(state="disabled")
+            auto_scr = entry.get("auto_scroll_var")
+            if auto_scr is None or bool(auto_scr.get()):
+                txt.see(tk.END)
+        except tk.TclError:
+            pass
+
+    def open_kernel_debug_window(
+        self,
+        session_name: str,
+        *,
+        session_obj: grabber.SessionInfo | None = None,
+        session_url: str | None = None,
+        auto_running: bool = False,
+        start_immediately: bool = False,
+    ) -> tk.Toplevel | None:
+        """Open (or focus) a dedicated 2-pane Kernel Execution & Parameter Debug Window for `session_name`."""
+        if self._closing or not self.show_popups:
+            return None
+        sess_key = (session_name or "").strip()
+        if not sess_key or sess_key == "?":
+            self.append_log(
+                "WARN",
+                f"[{_format_bjt_clock(self._clock())} BJT] 无效会话名，无法打开内核调试窗口。",
+            )
+            return None
+
+        existing = self._debug_windows.get(sess_key)
+        if existing is not None:
+            old_win = existing.get("win")
+            try:
+                if old_win is not None and old_win.winfo_exists():
+                    if session_url:
+                        existing["session_url"] = session_url
+                    old_win.deiconify()
+                    old_win.lift()
+                    old_win.focus_force()
+                    if start_immediately and callable(existing.get("trigger_run")):
+                        existing["trigger_run"]()
+                    return old_win
+            except tk.TclError:
+                pass
+            self._debug_windows.pop(sess_key, None)
+
+        raw_nb_path = nb_runner._strip_path_quotes(self.auto_run_notebook_path_var.get())
+        nb_path = Path(raw_nb_path) if raw_nb_path else None
+        nb_name = nb_path.name if (nb_path is not None and nb_path.name) else (raw_nb_path or "未指定笔记本")
+
+        win = tk.Toplevel(self.root)
+        self._register_dialog(win)
+        win.title(f"📋 笔记状态与调试控制台 - {sess_key} ({nb_name})")
+        win.geometry("1120x700")
+        win.minsize(880, 540)
+
+        saved_st = self._session_nb_states.get(sess_key) or {}
+        run_stop_evt = threading.Event()
+        init_pub_url = str(saved_st.get("public_url") or "").strip() or "（等待内核输出或点击「刷新远端状态」自动捕获外部公网 API...）"
+        public_url_var = tk.StringVar(master=win, value=init_pub_url)
+        auto_scroll_var = tk.BooleanVar(master=win, value=True)
+
+        # ---- 顶部控制栏 ----
+        top_bar = ttk.Frame(win, padding=(12, 10, 12, 6))
+        top_bar.pack(fill="x")
+
+        title_row = ttk.Frame(top_bar)
+        title_row.pack(fill="x", pady=(0, 6))
+        ttk.Label(
+            title_row,
+            text=f"会话: {sess_key}  |  笔记: {nb_name}",
+            font=("Microsoft YaHei UI", 10, "bold"),
+        ).pack(side="left")
+
+        if auto_running:
+            init_status_text, init_status_bg = "⚡ 自动运行中...", "#d97706"
+        elif saved_st.get("status_text"):
+            init_status_text = str(saved_st["status_text"])
+            init_status_bg = {
+                "ready": "#059669", "running": "#d97706", "error": "#dc2626", "stopped": "#64748b"
+            }.get(str(saved_st.get("status") or "idle"), "#475569")
+        else:
+            init_status_text, init_status_bg = "🟢 空闲就绪", "#059669"
+        status_lbl = tk.Label(
+            title_row,
+            text=init_status_text,
+            bg=init_status_bg,
+            fg="#ffffff",
+            font=("Microsoft YaHei UI", 9, "bold"),
+            padx=10,
+            pady=2,
+        )
+        status_lbl.pack(side="right")
+
+        action_row = ttk.Frame(top_bar)
+        action_row.pack(fill="x", pady=(0, 6))
+
+        btn_run_direct = ttk.Button(action_row, text="▶ 直接运行笔记", style="Accent.TButton")
+        btn_run_direct.pack(side="left", padx=(0, 6))
+        btn_open_web = ttk.Button(action_row, text="🌐 打开笔记手动运行", style="Small.TButton")
+        btn_open_web.pack(side="left", padx=(0, 6))
+        btn_probe_remote = ttk.Button(
+            action_row,
+            text="🔄 刷新远端状态",
+            style="Small.TButton",
+            command=lambda: self._trigger_remote_notebook_probe(sess_key, quiet=False),
+        )
+        btn_probe_remote.pack(side="left", padx=(0, 6))
+        btn_stop = ttk.Button(action_row, text="⏹ 停止执行", style="Small.TButton")
+        btn_stop.pack(side="left", padx=(0, 6))
+        btn_save_only = ttk.Button(action_row, text="💾 仅保存参数", style="Small.TButton")
+        btn_save_only.pack(side="left", padx=(0, 6))
+        btn_reload = ttk.Button(action_row, text="↻ 重载笔记参数", style="Small.TButton")
+        btn_reload.pack(side="left")
+
+        ttk.Label(
+            top_bar,
+            text=(
+                "💡 操作提示：「▶ 直接运行笔记」保存左侧参数并直接在当前会话内核执行勾选单元，右侧实时显示进度与结果；"
+                "「🌐 打开笔记手动运行」用浏览器打开 Colab 网页端手动点表单或查看 HTML 仪表盘。调试时可勾选「步骤 2」单独测试！"
+            ),
+            foreground="#64748b",
+            wraplength=1060,
+            justify="left",
+        ).pack(anchor="w", pady=(0, 6))
+
+        # 外部公网 API 快捷栏
+        api_bar = ttk.Frame(top_bar)
+        api_bar.pack(fill="x")
+        ttk.Label(api_bar, text="🌍 外部公网 API:", font=("Microsoft YaHei UI", 9, "bold")).pack(side="left", padx=(0, 6))
+        api_entry = ttk.Entry(api_bar, textvariable=public_url_var, state="readonly")
+        api_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+        def _copy_pub_api() -> None:
+            u = public_url_var.get().strip()
+            if u.startswith("http"):
+                self.copy_text_to_clipboard(u)
+                self._append_debug_window_line(sess_key, "SUCCESS", f"[提示] 已复制外部公网 OpenAI Base URL: {u}")
+            else:
+                self._append_debug_window_line(sess_key, "WARN", "[提示] 尚未检测到外部公网 API 地址，请等待内核执行输出。")
+
+        def _visit_pub_api() -> None:
+            u = public_url_var.get().strip()
+            if u.startswith("http"):
+                target_u = f"{u.rstrip('/')}/models" if u.endswith("/v1") else u
+                grabber.open_session_in_browser(target_u, opener=self._browser_opener, clock=self._clock, log_callback=self.append_log)
+
+        ttk.Button(api_bar, text="📋 复制公网 API", style="Small.TButton", command=_copy_pub_api).pack(side="left", padx=(0, 4))
+        ttk.Button(api_bar, text="🌐 访问检测", style="Small.TButton", command=_visit_pub_api).pack(side="left")
+
+        # ---- 主双栏区域（左：单元选择 + 参数调试；右：实时输出控制台） ----
+        paned = ttk.PanedWindow(win, orient="horizontal")
+        paned.pack(fill="both", expand=True, padx=12, pady=(4, 12))
+
+        left_frame = ttk.LabelFrame(paned, text="🎛️ 笔记单元与可选项调试", padding=(8, 6))
+        right_frame = ttk.LabelFrame(paned, text="📟 实时内核输出与运行状态", padding=(8, 6))
+        paned.add(left_frame, weight=2)
+        paned.add(right_frame, weight=3)
+
+        # 左侧滚动画布
+        l_canvas = tk.Canvas(left_frame, highlightthickness=0)
+        l_vsb = ttk.Scrollbar(left_frame, orient="vertical", command=l_canvas.yview)
+        l_inner = ttk.Frame(l_canvas)
+        l_inner.bind("<Configure>", lambda _e: l_canvas.configure(scrollregion=l_canvas.bbox("all")))
+        l_win = l_canvas.create_window((0, 0), window=l_inner, anchor="nw")
+        l_canvas.bind("<Configure>", lambda e: l_canvas.itemconfigure(l_win, width=e.width))
+        l_canvas.configure(yscrollcommand=l_vsb.set)
+        l_canvas.pack(side="left", fill="both", expand=True)
+        l_vsb.pack(side="right", fill="y")
+
+        # 局部鼠标滚轮：仅当指针悬停在左侧参数区时滚动左侧画布，不干扰右侧日志滚动
+        def _on_left_wheel(event: Any) -> None:
+            delta = int(-1 * (event.delta / 120)) if getattr(event, "delta", 0) else 0
+            if delta:
+                try:
+                    l_canvas.yview_scroll(delta, "units")
+                except tk.TclError:
+                    pass
+
+        l_canvas.bind("<Enter>", lambda _e: l_canvas.bind_all("<MouseWheel>", _on_left_wheel))
+        l_canvas.bind("<Leave>", lambda _e: l_canvas.unbind_all("<MouseWheel>"))
+
+        def _on_dbg_destroy(event: Any) -> None:
+            if getattr(event, "widget", None) is win:
+                try:
+                    l_canvas.unbind_all("<MouseWheel>")
+                except tk.TclError:
+                    pass
+
+        win.bind("<Destroy>", _on_dbg_destroy, add="+")
+
+        # 右侧控制台工具条 + 输出区
+        r_tb = ttk.Frame(right_frame)
+        r_tb.pack(fill="x", pady=(0, 4))
+        ttk.Checkbutton(r_tb, text="自动滚屏", variable=auto_scroll_var).pack(side="left")
+
+        log_box_frame = ttk.Frame(right_frame)
+        log_box_frame.pack(fill="both", expand=True)
+        dbg_text = tk.Text(
+            log_box_frame,
+            wrap="word",
+            state="disabled",
+            bg="#0f172a",
+            fg="#e2e8f0",
+            insertbackground="#38bdf8",
+            font=("Consolas", 10),
+            padx=10,
+            pady=8,
+            relief="flat",
+        )
+        r_vsb = ttk.Scrollbar(log_box_frame, orient="vertical", command=dbg_text.yview)
+        dbg_text.configure(yscrollcommand=r_vsb.set)
+        dbg_text.pack(side="left", fill="both", expand=True)
+        r_vsb.pack(side="right", fill="y")
+
+        dbg_text.tag_configure("INFO", foreground="#e2e8f0")
+        dbg_text.tag_configure("SUCCESS", foreground="#34d399")
+        dbg_text.tag_configure("WARN", foreground="#fbbf24")
+        dbg_text.tag_configure("ERROR", foreground="#f87171")
+        dbg_text.tag_configure("URL", foreground="#38bdf8", font=("Consolas", 10, "bold"))
+
+        def _copy_dbg_log() -> None:
+            content = dbg_text.get("1.0", tk.END).strip()
+            if content:
+                self.copy_text_to_clipboard(content)
+                self._append_debug_window_line(sess_key, "SUCCESS", "[提示] 已复制右侧全部调试输出到剪贴板。")
+
+        def _clear_dbg_log() -> None:
+            dbg_text.configure(state="normal")
+            dbg_text.delete("1.0", tk.END)
+            dbg_text.configure(state="disabled")
+            cur_entry = self._debug_windows.get(sess_key)
+            if cur_entry is not None:
+                cur_entry["line_count"] = 0
+
+        ttk.Button(r_tb, text="🧹 清空输出", style="Small.TButton", command=_clear_dbg_log).pack(side="right")
+        ttk.Button(r_tb, text="📋 复制输出", style="Small.TButton", command=_copy_dbg_log).pack(side="right", padx=(0, 6))
+
+        cell_check_vars: list[tuple[nb_runner.NotebookCellPlan, tk.BooleanVar]] = []
+        param_bindings: list[tuple[nb_runner.NotebookParamField, tk.Variable]] = []
+
+        def _populate_left_panel() -> None:
+            for child in l_inner.winfo_children():
+                child.destroy()
+            cell_check_vars.clear()
+            param_bindings.clear()
+
+            cur_raw = nb_runner._strip_path_quotes(self.auto_run_notebook_path_var.get())
+            cur_path = Path(cur_raw) if cur_raw else None
+            if cur_path is None or not cur_path.is_file() or cur_path.suffix.lower() != ".ipynb":
+                ttk.Label(
+                    l_inner,
+                    text=(
+                        f"当前路径不是本地 .ipynb 文件（{cur_raw or '未配置'}）。\n"
+                        "仍可点击上方「▶ 直接运行笔记」或「🌐 打开笔记手动运行」，\n"
+                        "如需调试表单选项，请在主界面选择本地 .ipynb 文件后点「🔄 刷新参数」。"
+                    ),
+                    foreground="#64748b",
+                    wraplength=390,
+                    justify="left",
+                ).pack(anchor="w", padx=6, pady=8)
+                return
+
+            plans = nb_runner.inspect_ipynb_plan(cur_path)
+            if not plans:
+                ttk.Label(l_inner, text="未在笔记本中检测到代码单元。", foreground="#64748b").pack(anchor="w", padx=6, pady=8)
+                return
+
+            # 1) 单元勾选区
+            ttk.Label(
+                l_inner,
+                text="📦 勾选要由内核执行的单元（默认仅勾核心启动单元）:",
+                font=("Microsoft YaHei UI", 9, "bold"),
+            ).pack(anchor="w", padx=4, pady=(2, 4))
+
+            for c_plan in plans:
+                c_var = tk.BooleanVar(master=win, value=not c_plan.skipped)
+                if c_plan.skipped and ("监控" in c_plan.title or "看板" in c_plan.title):
+                    suffix = "（默认跳过·持续循环监控，建议网页端运行）"
+                elif c_plan.skipped:
+                    suffix = "（默认跳过·可选测试，可勾选单独调试）"
+                else:
+                    suffix = "（核心单元·默认运行）"
+                ttk.Checkbutton(
+                    l_inner,
+                    text=f"单元 {c_plan.cell_index}: {c_plan.title[:34]} {suffix}",
+                    variable=c_var,
+                ).pack(anchor="w", padx=8, pady=2)
+                cell_check_vars.append((c_plan, c_var))
+
+            ttk.Separator(l_inner, orient="horizontal").pack(fill="x", pady=(8, 6))
+
+            # 2) 参数配置区
+            for c_plan in plans:
+                if not c_plan.params:
+                    continue
+                ttk.Label(
+                    l_inner,
+                    text=f"⚙️ 单元 {c_plan.cell_index} 参数选项 · {c_plan.title[:30]}",
+                    font=("Microsoft YaHei UI", 9, "bold"),
+                ).pack(anchor="w", padx=4, pady=(4, 4))
+                p_grid = ttk.Frame(l_inner)
+                p_grid.pack(fill="x", padx=4, pady=(0, 6))
+                p_grid.columnconfigure(1, weight=1)
+                r = 0
+                for pf in c_plan.params:
+                    ttk.Label(p_grid, text=pf.name, width=21, anchor="w").grid(
+                        row=r, column=0, sticky="w", padx=(2, 6), pady=2
+                    )
+                    if pf.kind == "boolean":
+                        v: tk.Variable = tk.BooleanVar(master=win, value=bool(pf.value))
+                        ttk.Checkbutton(p_grid, text=pf.comment[:46] or "启用", variable=v).grid(
+                            row=r, column=1, sticky="w", pady=2
+                        )
+                    elif pf.kind in ("dropdown", "combo") and pf.options:
+                        v = tk.StringVar(master=win, value=str(pf.value))
+                        ttk.Combobox(
+                            p_grid,
+                            textvariable=v,
+                            values=[str(o) for o in pf.options],
+                            state="normal" if pf.kind == "combo" else "readonly",
+                        ).grid(row=r, column=1, sticky="ew", pady=2)
+                    else:
+                        v = tk.StringVar(master=win, value=str(pf.value))
+                        ttk.Entry(p_grid, textvariable=v, show="*" if pf.is_secret else "").grid(
+                            row=r, column=1, sticky="ew", pady=2
+                        )
+                    param_bindings.append((pf, v))
+                    r += 1
+                    if pf.comment and pf.kind != "boolean":
+                        ttk.Label(p_grid, text=pf.comment, foreground="#64748b", wraplength=300, justify="left").grid(
+                            row=r, column=1, sticky="w", pady=(0, 3)
+                        )
+                        r += 1
+
+        def _save_left_params(*, silent_if_none: bool = False) -> bool:
+            cur_raw = nb_runner._strip_path_quotes(self.auto_run_notebook_path_var.get())
+            cur_path = Path(cur_raw) if cur_raw else None
+            if cur_path is None or not cur_path.is_file() or cur_path.suffix.lower() != ".ipynb" or not param_bindings:
+                if not silent_if_none:
+                    self._append_debug_window_line(sess_key, "WARN", "[参数] 当前无本地 .ipynb 表单参数可保存。")
+                return True
+            updates: dict[tuple[int, str], Any] = {}
+            for pf, var in param_bindings:
+                if pf.kind == "boolean":
+                    updates[(pf.cell_index, pf.name)] = bool(var.get())
+                elif pf.is_raw:
+                    raw_s = str(var.get()).strip()
+                    try:
+                        updates[(pf.cell_index, pf.name)] = int(raw_s)
+                    except ValueError:
+                        try:
+                            updates[(pf.cell_index, pf.name)] = float(raw_s)
+                        except ValueError:
+                            updates[(pf.cell_index, pf.name)] = raw_s
+                else:
+                    updates[(pf.cell_index, pf.name)] = str(var.get())
+            try:
+                cnt = nb_runner.save_ipynb_param_updates(cur_path, updates)
+            except Exception as exc:
+                self._append_debug_window_line(sess_key, "ERROR", f"[参数] 保存参数至 {cur_path.name} 失败：{exc}")
+                return False
+            self._append_debug_window_line(sess_key, "SUCCESS", f"[参数] 已保存 {cnt} 项配置至 {cur_path.name}。")
+            return True
+
+        def _open_web_manual() -> None:
+            entry = self._debug_windows.get(sess_key) or {}
+            known_url = entry.get("session_url")
+            if known_url:
+                self._append_debug_window_line(sess_key, "INFO", f"[网页打开] 正在浏览器打开手动运行地址: {known_url}")
+                grabber.open_session_in_browser(known_url, opener=self._browser_opener, clock=self._clock, log_callback=self.append_log)
+                return
+            resolved_bin, env, opts = self._resolve_effective_bin()
+            cfg = self.build_config_from_ui()
+            target_sess_obj = session_obj or next((s for s in self._sessions if s.name == sess_key), None)
+            if target_sess_obj is None:
+                target_sess_obj = grabber.SessionInfo(name=sess_key, endpoint="", hardware="", raw_line=sess_key)
+            self._append_debug_window_line(sess_key, "INFO", f"[网页打开] 正在解析会话 {sess_key} 的 Colab 网页链接...")
+
+            def _resolve_and_open() -> None:
+                try:
+                    url = self._resolve_session_url(
+                        target_sess_obj,
+                        resolved_bin,
+                        env,
+                        opts,
+                        cfg.notebook_url or None,
+                        colab_authuser=cfg.colab_authuser,
+                    )
+                except Exception as exc:
+                    self._enqueue_event(("debug_win_log", (sess_key, "ERROR", f"[网页打开] 解析链接失败：{exc}")))
+                    return
+                if not url:
+                    self._enqueue_event(("debug_win_log", (sess_key, "WARN", f"[网页打开] 无法获取会话 {sess_key} 的网页链接。")))
+                    return
+                self._enqueue_event(("debug_win_url", (sess_key, url)))
+                self._enqueue_event(("debug_win_log", (sess_key, "SUCCESS", f"[网页打开] 已在浏览器打开（手动运行模式）: {url}")))
+                grabber.open_session_in_browser(url, opener=self._browser_opener, clock=self._clock, log_callback=lambda l, m: self._enqueue_event(("log", (l, m))))
+
+            threading.Thread(target=_resolve_and_open, name=f"colab-dbg-web-{sess_key}", daemon=True).start()
+
+        def _stop_current_run() -> None:
+            run_stop_evt.set()
+            cur_entry = self._debug_windows.get(sess_key)
+            if cur_entry and cur_entry.get("post_grab_auto") and self._stop_event is not None:
+                self._stop_event.set()
+            self._set_debug_window_status(sess_key, "⏹ 正在停止...", "#dc2626")
+            self._append_debug_window_line(sess_key, "WARN", "[操作] 已发送停止信号，正在中止当前内核执行（不会释放 GPU 会话）...")
+
+        def _run_directly() -> None:
+            entry = self._debug_windows.get(sess_key)
+            if entry and entry.get("running"):
+                self._append_debug_window_line(sess_key, "WARN", "[提示] 当前会话已有内核任务正在运行，请等待完成或先点击「⏹ 停止执行」。")
+                return
+            if not _save_left_params(silent_if_none=True):
+                return
+            selected = [c.cell_index for c, v in cell_check_vars if v.get()] if cell_check_vars else None
+            if cell_check_vars and not selected:
+                self._append_debug_window_line(sess_key, "WARN", "[提示] 请至少在左侧勾选 1 个要执行的代码单元！")
+                return
+
+            resolved_bin, env, opts = self._resolve_effective_bin()
+            if resolved_bin is None:
+                self._append_debug_window_line(sess_key, "ERROR", "[错误] 未找到 colab 可执行文件，请检查 CLI 配置。")
+                return
+            cfg = self.build_config_from_ui()
+            run_stop_evt.clear()
+            if entry is not None:
+                entry["running"] = True
+                entry["post_grab_auto"] = False
+            self._active_autorun_session = sess_key
+            self._set_debug_window_status(sess_key, "⚡ 内核执行中...", "#d97706")
+            self._append_debug_window_line(
+                sess_key,
+                "INFO",
+                f"══════════ [{_format_bjt_clock(self._clock())} BJT] 开始内核直接执行 (单元={selected if selected else '默认'}) ══════════",
+            )
+
+            def _exec_worker() -> None:
+                try:
+                    res = nb_runner.run_notebook_on_session(
+                        resolved_bin,
+                        sess_key,
+                        env,
+                        opts,
+                        notebook_path=cfg.auto_run_notebook_path,
+                        notebook_url=cfg.notebook_url or None,
+                        timeout=cfg.auto_run_timeout,
+                        continue_on_error=cfg.auto_run_continue_on_error,
+                        selected_cells=selected,
+                        clock=self._clock,
+                        runner=self._runner,
+                        log_callback=lambda lvl, ln: self._enqueue_event(("debug_win_log", (sess_key, lvl, ln))),
+                        stop_event=run_stop_evt,
+                    )
+                except Exception as exc:
+                    res = nb_runner.NotebookRunResult(
+                        ok=False,
+                        mode="kernel",
+                        source=cfg.auto_run_notebook_path or "notebook",
+                        detail=str(exc),
+                    )
+                self._enqueue_event(("debug_win_done", (sess_key, res)))
+
+            threading.Thread(target=_exec_worker, name=f"colab-dbg-run-{sess_key}", daemon=True).start()
+
+        btn_run_direct.configure(command=_run_directly)
+        btn_open_web.configure(command=_open_web_manual)
+        btn_stop.configure(command=_stop_current_run)
+        btn_save_only.configure(command=lambda: _save_left_params(silent_if_none=False))
+        btn_reload.configure(command=_populate_left_panel)
+
+        self._debug_windows[sess_key] = {
+            "win": win,
+            "status_lbl": status_lbl,
+            "log_text": dbg_text,
+            "public_url_var": public_url_var,
+            "auto_scroll_var": auto_scroll_var,
+            "session_url": session_url,
+            "running": bool(auto_running),
+            "post_grab_auto": bool(auto_running),
+            "line_count": 0,
+            "stop_evt": run_stop_evt,
+            "trigger_run": _run_directly,
+        }
+
+        def _on_close() -> None:
+            run_stop_evt.set()
+            self._debug_windows.pop(sess_key, None)
+            if self._active_autorun_session == sess_key:
+                self._active_autorun_session = None
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
+        win.protocol("WM_DELETE_WINDOW", _on_close)
+        _populate_left_panel()
+
+        # 恢复该会话持久化的历史输出（重启软件后立即可见上次运行结果与公网链接）
+        saved_logs = saved_st.get("logs") or []
+        if saved_logs and not start_immediately:
+            self._append_debug_window_line(
+                sess_key,
+                "INFO",
+                f"─── 已恢复会话 {sess_key} 的最近记录 ({len(saved_logs)} 行，更新于 {saved_st.get('updated_at') or '-'}) ───",
+            )
+            for item in saved_logs[-120:]:
+                if isinstance(item, (list, tuple)) and len(item) >= 2:
+                    self._append_debug_window_line(sess_key, str(item[0]), str(item[1]))
+
+        if auto_running:
+            self._append_debug_window_line(
+                sess_key,
+                "INFO",
+                f"[{_format_bjt_clock(self._clock())} BJT] 🎉 抢卡成功！已自动绑定会话 {sess_key}，正在接收实时内核执行日志...",
+            )
+            self._append_debug_window_line(
+                sess_key,
+                "INFO",
+                "[提示] 如需修改参数重新调试，可在左侧修改后点「▶ 直接运行笔记」；或点「🌐 打开笔记手动运行」进入 Colab 网页端。",
+            )
+        elif not start_immediately:
+            if not saved_logs:
+                self._append_debug_window_line(
+                    sess_key,
+                    "INFO",
+                    f"[{_format_bjt_clock(self._clock())} BJT] 已打开会话 {sess_key} 的笔记控制台，正在自动探活远端实时状态...",
+                )
+            if self._runner is subprocess.run:
+                self._schedule_after(120, lambda: self._trigger_remote_notebook_probe(sess_key, quiet=False))
+
+        if start_immediately:
+            self._schedule_after(80, _run_directly)
+        return win
+
     def run_selected_notebook_action(self) -> bool:
         """Run the configured notebook/script on the selected session via `nb_runner`."""
         session = self._get_selected_session()
@@ -4739,8 +6034,22 @@ class ColabAutoApp:
 
         cfg = self.build_config_from_ui()
         mode = cfg.auto_run_mode
+        drive_target_url, drive_target_id = nb_runner.resolve_effective_drive_target(
+            cfg.auto_run_notebook_path, cfg.notebook_url
+        )
+        is_drive_kernel_fallback = mode in ("kernel", "both") and bool(drive_target_id)
+        if (
+            mode == "kernel"
+            and not is_drive_kernel_fallback
+            and bool(self.auto_run_debug_window_var.get())
+            and self.show_popups
+        ):
+            self.open_kernel_debug_window(
+                session.name, session_obj=session, start_immediately=True
+            )
+            return True
         resolved_bin, env, opts = self._resolve_effective_bin()
-        if mode in ("kernel", "both") and resolved_bin is None:
+        if mode in ("kernel", "both") and not is_drive_kernel_fallback and resolved_bin is None:
             raw_bin = self.colab_bin_var.get().strip() or "colab"
             err_msg = ssh_helper.append_remediation(
                 f"未找到可执行文件 '{raw_bin}'。",
@@ -4753,20 +6062,23 @@ class ColabAutoApp:
             return False
 
         def _task() -> None:
-            if mode == "browser_script":
+            if mode == "browser_script" or is_drive_kernel_fallback:
                 try:
                     raw_url = self._resolve_session_url(
                         session,
                         resolved_bin,
                         env,
                         opts,
-                        cfg.notebook_url or None,
+                        cfg.notebook_url or drive_target_url or None,
                         colab_authuser=cfg.colab_authuser,
                     )
                     autorun_url = nb_runner.append_autorun_hash(raw_url) if raw_url else None
-                    self._enqueue_event(
-                        ("run_notebook_browser_result", (session.name, autorun_url, ""))
+                    event_payload = (
+                        (session.name, autorun_url, "", "drive_kernel_fallback")
+                        if is_drive_kernel_fallback
+                        else (session.name, autorun_url, "")
                     )
+                    self._enqueue_event(("run_notebook_browser_result", event_payload))
                 except Exception as exc:
                     self._enqueue_event(
                         ("run_notebook_browser_result", (session.name, None, str(exc)))
@@ -4799,6 +6111,7 @@ class ColabAutoApp:
                     notebook_path=cfg.auto_run_notebook_path,
                     notebook_url=cfg.notebook_url or None,
                     timeout=cfg.auto_run_timeout,
+                    continue_on_error=cfg.auto_run_continue_on_error,
                     clock=self._clock,
                     runner=self._runner,
                     log_callback=lambda lvl, line: self._enqueue_event(("log", (lvl, line))),
@@ -4906,6 +6219,7 @@ class ColabAutoApp:
                 env,
                 opts,
                 runner=self._runner,
+                stop_event=self._op_stop_event,
             )
             self._enqueue_event(("probe_result", res))
 
@@ -4944,6 +6258,7 @@ class ColabAutoApp:
                 opts,
                 clock=self._clock,
                 runner=self._runner,
+                stop_event=self._op_stop_event,
             )
             self._enqueue_event(
                 ("telemetry_result", (session.name, ok, sample, detail))
@@ -5003,6 +6318,7 @@ class ColabAutoApp:
                 env,
                 opts,
                 runner=self._runner,
+                stop_event=self._op_stop_event,
             )
             self._enqueue_event(
                 ("restart_kernel_result", (session.name, ok, detail))
@@ -5043,6 +6359,7 @@ class ColabAutoApp:
                 session_name=cpu_name,
                 high_mem=high_mem,
                 runner=self._runner,
+                stop_event=self._op_stop_event,
             )
             self._enqueue_event(("create_cpu_result", (ok, sess_name, detail)))
 
@@ -5066,7 +6383,11 @@ class ColabAutoApp:
 
         def _task() -> None:
             ok, text = grabber.fetch_usage_info(
-                resolved_bin, env, opts, runner=self._runner
+                resolved_bin,
+                env,
+                opts,
+                runner=self._runner,
+                stop_event=self._op_stop_event,
             )
             self._enqueue_event(("usage_result", (ok, text)))
 
@@ -5238,6 +6559,14 @@ class ColabAutoApp:
 
         self.stop_keep_alive(silent=True)
 
+        known_hw = self._session_hardware.get(target, "")
+        if not known_hw:
+            for item in self._sessions:
+                if item.name == target:
+                    known_hw = self._effective_session_hardware(item)
+                    break
+        self._record_session_observation(target, known_hw)
+
         cfg = self.build_config_from_ui()
         effective_interval = (
             float(interval_minutes)
@@ -5368,6 +6697,8 @@ class ColabAutoApp:
 
         self.stop_idle_guard(silent=True)
 
+        self._record_session_observation(target, hardware)
+
         cfg = self.build_config_from_ui()
         stop_evt = threading.Event()
         self._idle_guard_stop_event = stop_evt
@@ -5465,6 +6796,1094 @@ class ColabAutoApp:
             return False
         return self.start_idle_guard(
             session.name, endpoint=session.endpoint, hardware=session.hardware
+        )
+
+    def _trigger_auto_regrab(self) -> None:
+        self._auto_regrab_after_id = None
+        if self._closing or self._is_grabbing:
+            return
+        if not bool(self.auto_regrab_on_disconnect_var.get()):
+            return
+        self.start_grabbing(dry_run=False)
+
+    def open_file_manager_dialog(
+        self, *, initial_dir: str = "/content"
+    ) -> tk.Toplevel | None:
+        """Open a non-modal themed remote file manager dialog for the selected session."""
+        if self._closing:
+            return None
+        session = self._get_selected_session()
+        if session is None:
+            self.append_log(
+                "WARN",
+                f"[{_format_bjt_clock(self._clock())} BJT] 请先在列表中选择一个活跃会话。",
+            )
+            return None
+        if not session.name or session.name == "?":
+            err_msg = ssh_helper.append_remediation(
+                "孤儿会话 ([?]) 没有本地会话名称，无法打开远程文件传输管理器。",
+                context="probe",
+            )
+            self.append_log(
+                "ERROR",
+                f"[{_format_bjt_clock(self._clock())} BJT] {err_msg}",
+            )
+            return None
+
+        resolved_bin, _env, _opts = self._resolve_effective_bin()
+        if resolved_bin is None:
+            raw_bin = self.colab_bin_var.get().strip() or "colab"
+            err_msg = ssh_helper.append_remediation(
+                f"未找到可执行文件 '{raw_bin}'。"
+            )
+            self.append_log(
+                "ERROR",
+                f"[{_format_bjt_clock(self._clock())} BJT] {err_msg}",
+            )
+            return None
+
+        palette = THEMES[self.current_theme]
+        win = tk.Toplevel(self.root)
+        self._register_dialog(win)
+        win.title(f"远程文件传输 - {session.name} ({session.hardware or '-'})")
+        win.configure(bg=palette["surface"])
+        win.minsize(560, 380)
+        win.geometry("660x440")
+
+        self._next_file_dialog_id += 1
+        dlg_id = self._next_file_dialog_id
+        session_name = session.name
+
+        path_var = tk.StringVar(master=win, value=initial_dir or "/content")
+        status_var = tk.StringVar(
+            master=win, value=f"正在读取 {session_name}:{path_var.get()}..."
+        )
+
+        frame = ttk.Frame(win, style="Surface.TFrame", padding=(12, 10))
+        frame.pack(fill="both", expand=True)
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(2, weight=1)
+
+        top_info = ttk.Frame(frame, style="Surface.TFrame")
+        top_info.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        ttk.Label(
+            top_info,
+            text=f"会话: {session.name} ({session.hardware or '-'})",
+            style="CardTitle.TLabel",
+        ).pack(side="left")
+        ttk.Label(
+            top_info,
+            text=f"Endpoint: {session.endpoint or '-'}",
+            style="Muted.TLabel",
+        ).pack(side="right")
+
+        nav_row = ttk.Frame(frame, style="Surface.TFrame")
+        nav_row.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        nav_row.columnconfigure(1, weight=1)
+        ttk.Label(nav_row, text="远程路径:", style="Surface.TLabel").grid(
+            row=0, column=0, sticky="w", padx=(0, 6)
+        )
+        path_entry = ttk.Entry(nav_row, textvariable=path_var)
+        path_entry.grid(row=0, column=1, sticky="ew", padx=(0, 6))
+
+        tree_wrap = ttk.Frame(frame, style="Surface.TFrame")
+        tree_wrap.grid(row=2, column=0, sticky="nsew", pady=(0, 6))
+        tree_wrap.columnconfigure(0, weight=1)
+        tree_wrap.rowconfigure(0, weight=1)
+
+        tree = ttk.Treeview(
+            tree_wrap,
+            columns=("name", "kind", "remote_path"),
+            show="headings",
+            selectmode="browse",
+        )
+        tree.heading("name", text="名称", anchor="w")
+        tree.heading("kind", text="类型", anchor="center")
+        tree.heading("remote_path", text="远程路径", anchor="w")
+        tree.column("name", width=220, minwidth=120, stretch=True)
+        tree.column("kind", width=65, minwidth=55, anchor="center", stretch=False)
+        tree.column("remote_path", width=260, minwidth=140, stretch=True)
+        tree.tag_configure(
+            "even", background=palette["tree_row_even"], foreground=palette["fg"]
+        )
+        tree.tag_configure(
+            "odd", background=palette["tree_row_odd"], foreground=palette["fg"]
+        )
+
+        v_scroll = ttk.Scrollbar(tree_wrap, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=v_scroll.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        v_scroll.grid(row=0, column=1, sticky="ns")
+
+        ttk.Label(
+            frame,
+            textvariable=status_var,
+            style="Muted.TLabel",
+            wraplength=620,
+            justify="left",
+        ).grid(row=3, column=0, sticky="ew", pady=(0, 6))
+
+        btn_row = ttk.Frame(frame, style="Surface.TFrame")
+        btn_row.grid(row=4, column=0, sticky="ew")
+
+        dlg_state: dict[str, Any] = {
+            "win": win,
+            "tree": tree,
+            "path_var": path_var,
+            "status_var": status_var,
+            "entries": [],
+            "session_name": session_name,
+            "refresh_fn": None,
+        }
+        self._file_dialogs[dlg_id] = dlg_state
+
+        def _update_theme(pal: dict[str, Any]) -> None:
+            if not win.winfo_exists():
+                return
+            win.configure(bg=pal["surface"])
+            tree.tag_configure(
+                "even", background=pal["tree_row_even"], foreground=pal["fg"]
+            )
+            tree.tag_configure(
+                "odd", background=pal["tree_row_odd"], foreground=pal["fg"]
+            )
+
+        self._dialog_theme_updaters[dlg_id] = _update_theme
+
+        def _on_destroy(event: tk.Event[Any]) -> None:
+            if event.widget is win:
+                self._file_dialogs.pop(dlg_id, None)
+                self._dialog_theme_updaters.pop(dlg_id, None)
+
+        win.bind("<Destroy>", _on_destroy, add="+")
+
+        def _refresh_dir() -> None:
+            if self._closing:
+                return
+            try:
+                if not win.winfo_exists():
+                    return
+                target_dir = path_var.get().strip() or "/content"
+                path_var.set(target_dir)
+                status_var.set(f"正在读取 {session_name}:{target_dir}...")
+            except tk.TclError:
+                return
+
+            cur_bin, cur_env, cur_opts = self._resolve_effective_bin()
+            if cur_bin is None:
+                raw_bin = self.colab_bin_var.get().strip() or "colab"
+                err_msg = ssh_helper.append_remediation(
+                    f"未找到可执行文件 '{raw_bin}'。"
+                )
+                self.append_log(
+                    "ERROR",
+                    f"[{_format_bjt_clock(self._clock())} BJT] {err_msg}",
+                )
+                try:
+                    if win.winfo_exists():
+                        status_var.set(err_msg)
+                except tk.TclError:
+                    pass
+                return
+
+            def _task() -> None:
+                try:
+                    ok, entries, detail = ops.list_remote_files(
+                        cur_bin,
+                        session_name,
+                        cur_env,
+                        cur_opts,
+                        remote_path=target_dir,
+                        runner=self._runner,
+                        stop_event=self._op_stop_event,
+                    )
+                except Exception as exc:
+                    ok, entries, detail = False, [], str(exc)
+                self._enqueue_event(
+                    (
+                        "file_mgr_result",
+                        (dlg_id, "list", (session_name, target_dir, ok, entries, detail)),
+                    )
+                )
+
+            self._run_io_task(
+                _task, name="colab-file-list", task_key=f"file_mgr_list_{dlg_id}"
+            )
+
+        dlg_state["refresh_fn"] = _refresh_dir
+
+        def _go_parent() -> None:
+            try:
+                if not win.winfo_exists():
+                    return
+                path_var.set(_parent_remote_path(path_var.get()))
+            except tk.TclError:
+                return
+            _refresh_dir()
+
+        def _get_selected_entry() -> ops.RemoteFileEntry | None:
+            try:
+                sel = tree.selection()
+            except tk.TclError:
+                return None
+            if not sel:
+                return None
+            try:
+                idx = int(sel[0])
+            except ValueError:
+                return None
+            entries = dlg_state.get("entries") or []
+            if 0 <= idx < len(entries):
+                return entries[idx]
+            return None
+
+        def _on_tree_double_click(_event: tk.Event[Any]) -> None:
+            entry = _get_selected_entry()
+            if entry is not None and entry.is_dir:
+                try:
+                    cur_dir = path_var.get().strip() or "/content"
+                    next_dir = entry.remote_path or _join_remote_path(cur_dir, entry.name)
+                    path_var.set(next_dir)
+                except tk.TclError:
+                    return
+                _refresh_dir()
+
+        def _upload_file() -> None:
+            if self._closing:
+                return
+            try:
+                if not win.winfo_exists():
+                    return
+                local_path = filedialog.askopenfilename(
+                    parent=win,
+                    title=f"上传本地文件到 {session_name}",
+                )
+            except tk.TclError:
+                return
+            if not local_path:
+                return
+            try:
+                cur_dir = path_var.get().strip() or "/content"
+                remote_target = _join_remote_path(cur_dir, Path(local_path).name)
+                status_var.set(f"正在上传 {Path(local_path).name}...")
+            except tk.TclError:
+                return
+
+            cur_bin, cur_env, cur_opts = self._resolve_effective_bin()
+            if cur_bin is None:
+                raw_bin = self.colab_bin_var.get().strip() or "colab"
+                err_msg = ssh_helper.append_remediation(
+                    f"未找到可执行文件 '{raw_bin}'。"
+                )
+                self.append_log(
+                    "ERROR",
+                    f"[{_format_bjt_clock(self._clock())} BJT] {err_msg}",
+                )
+                return
+
+            def _task() -> None:
+                try:
+                    ok, detail = ops.upload_remote_file(
+                        cur_bin,
+                        session_name,
+                        local_path,
+                        remote_target,
+                        cur_env,
+                        cur_opts,
+                        runner=self._runner,
+                        stop_event=self._op_stop_event,
+                    )
+                except Exception as exc:
+                    ok, detail = False, str(exc)
+                self._enqueue_event(
+                    (
+                        "file_mgr_result",
+                        (
+                            dlg_id,
+                            "upload",
+                            (session_name, local_path, remote_target, ok, detail),
+                        ),
+                    )
+                )
+
+            self._run_io_task(
+                _task, name="colab-file-upload", task_key=f"file_mgr_upload_{dlg_id}"
+            )
+
+        def _download_selected() -> None:
+            if self._closing:
+                return
+            entry = _get_selected_entry()
+            if entry is None:
+                msg = "请先在列表中选择要下载的远程文件。"
+                self.append_log(
+                    "WARN",
+                    f"[{_format_bjt_clock(self._clock())} BJT] {msg}",
+                )
+                try:
+                    if win.winfo_exists():
+                        status_var.set(msg)
+                except tk.TclError:
+                    pass
+                return
+            if entry.is_dir:
+                msg = "暂不支持直接下载目录，请双击进入目录后选择具体文件。"
+                self.append_log(
+                    "WARN",
+                    f"[{_format_bjt_clock(self._clock())} BJT] {msg}",
+                )
+                try:
+                    if win.winfo_exists():
+                        status_var.set(msg)
+                except tk.TclError:
+                    pass
+                return
+
+            try:
+                if not win.winfo_exists():
+                    return
+                local_path = filedialog.asksaveasfilename(
+                    parent=win,
+                    title=f"下载远程文件 {entry.name}",
+                    initialfile=entry.name,
+                )
+            except tk.TclError:
+                return
+            if not local_path:
+                return
+            try:
+                cur_dir = path_var.get().strip() or "/content"
+                remote_src = entry.remote_path or _join_remote_path(cur_dir, entry.name)
+                status_var.set(f"正在下载 {entry.name}...")
+            except tk.TclError:
+                return
+
+            cur_bin, cur_env, cur_opts = self._resolve_effective_bin()
+            if cur_bin is None:
+                raw_bin = self.colab_bin_var.get().strip() or "colab"
+                err_msg = ssh_helper.append_remediation(
+                    f"未找到可执行文件 '{raw_bin}'。"
+                )
+                self.append_log(
+                    "ERROR",
+                    f"[{_format_bjt_clock(self._clock())} BJT] {err_msg}",
+                )
+                return
+
+            def _task() -> None:
+                try:
+                    ok, detail = ops.download_remote_file(
+                        cur_bin,
+                        session_name,
+                        remote_src,
+                        local_path,
+                        cur_env,
+                        cur_opts,
+                        runner=self._runner,
+                        stop_event=self._op_stop_event,
+                    )
+                except Exception as exc:
+                    ok, detail = False, str(exc)
+                self._enqueue_event(
+                    (
+                        "file_mgr_result",
+                        (
+                            dlg_id,
+                            "download",
+                            (session_name, remote_src, local_path, ok, detail),
+                        ),
+                    )
+                )
+
+            self._run_io_task(
+                _task,
+                name="colab-file-download",
+                task_key=f"file_mgr_download_{dlg_id}",
+            )
+
+        def _remove_selected() -> None:
+            if self._closing:
+                return
+            entry = _get_selected_entry()
+            if entry is None:
+                msg = "请先在列表中选择要删除的远程文件或目录。"
+                self.append_log(
+                    "WARN",
+                    f"[{_format_bjt_clock(self._clock())} BJT] {msg}",
+                )
+                try:
+                    if win.winfo_exists():
+                        status_var.set(msg)
+                except tk.TclError:
+                    pass
+                return
+            try:
+                cur_dir = path_var.get().strip() or "/content"
+                remote_target = entry.remote_path or _join_remote_path(cur_dir, entry.name)
+            except tk.TclError:
+                return
+
+            if self.show_popups:
+                kind_txt = "目录" if entry.is_dir else "文件"
+                confirmed = messagebox.askyesno(
+                    "确认删除远程文件",
+                    f"确定删除会话 {session_name} 中的远程{kind_txt} {remote_target} 吗？删除后不可恢复。",
+                    parent=win,
+                )
+                if not confirmed:
+                    return
+
+            cur_bin, cur_env, cur_opts = self._resolve_effective_bin()
+            if cur_bin is None:
+                raw_bin = self.colab_bin_var.get().strip() or "colab"
+                err_msg = ssh_helper.append_remediation(
+                    f"未找到可执行文件 '{raw_bin}'。"
+                )
+                self.append_log(
+                    "ERROR",
+                    f"[{_format_bjt_clock(self._clock())} BJT] {err_msg}",
+                )
+                return
+
+            try:
+                if win.winfo_exists():
+                    status_var.set(f"正在删除 {entry.name}...")
+            except tk.TclError:
+                return
+
+            def _task() -> None:
+                try:
+                    ok, detail = ops.remove_remote_file(
+                        cur_bin,
+                        session_name,
+                        remote_target,
+                        cur_env,
+                        cur_opts,
+                        runner=self._runner,
+                        stop_event=self._op_stop_event,
+                    )
+                except Exception as exc:
+                    ok, detail = False, str(exc)
+                self._enqueue_event(
+                    (
+                        "file_mgr_result",
+                        (dlg_id, "remove", (session_name, remote_target, ok, detail)),
+                    )
+                )
+
+            self._run_io_task(
+                _task, name="colab-file-rm", task_key=f"file_mgr_rm_{dlg_id}"
+            )
+
+        ttk.Button(
+            nav_row, text="上级", style="Small.TButton", command=_go_parent, width=7
+        ).grid(row=0, column=2, padx=(0, 4))
+        ttk.Button(
+            nav_row, text="刷新", style="Small.TButton", command=_refresh_dir, width=7
+        ).grid(row=0, column=3)
+        path_entry.bind("<Return>", lambda _e: _refresh_dir())
+        tree.bind("<Double-1>", _on_tree_double_click)
+
+        ttk.Button(
+            btn_row,
+            text="上传文件...",
+            style="Accent.TButton",
+            command=_upload_file,
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            btn_row,
+            text="下载选中...",
+            style="Small.TButton",
+            command=_download_selected,
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            btn_row,
+            text="删除选中",
+            style="Danger.TButton",
+            command=_remove_selected,
+        ).pack(side="left")
+        ttk.Button(
+            btn_row, text="关闭", style="Small.TButton", command=win.destroy
+        ).pack(side="right")
+
+        _refresh_dir()
+        return win
+
+    def _handle_file_mgr_event(
+        self, dlg_id: int, op_kind: str, payload: Any
+    ) -> None:
+        dlg_state = self._file_dialogs.get(dlg_id)
+        if op_kind == "list":
+            sess_name, requested_dir, ok, entries, detail = payload
+            if not ok:
+                detail_msg = ssh_helper.append_remediation(detail, detail)
+                self.append_log(
+                    "ERROR",
+                    f"[{_format_bjt_clock(self._clock())} BJT] 读取远程目录失败 ({sess_name}:{requested_dir})：{detail_msg}",
+                )
+                if dlg_state is not None:
+                    win = dlg_state["win"]
+                    try:
+                        if win.winfo_exists():
+                            dlg_state["status_var"].set(f"读取失败：{detail}")
+                    except tk.TclError:
+                        pass
+                return
+
+            self.append_log(
+                "INFO",
+                f"[{_format_bjt_clock(self._clock())} BJT] 已列出远程目录 {sess_name}:{requested_dir}（共 {len(entries)} 项）。",
+            )
+            if dlg_state is not None:
+                win = dlg_state["win"]
+                tree = dlg_state["tree"]
+                try:
+                    if not win.winfo_exists():
+                        return
+                    for item_id in tree.get_children():
+                        tree.delete(item_id)
+                    dlg_state["entries"] = list(entries)
+                    for idx, entry in enumerate(entries):
+                        display_name = (
+                            f"{entry.name.rstrip('/')}/" if entry.is_dir else entry.name
+                        )
+                        kind_label = "目录" if entry.is_dir else "文件"
+                        tag = "even" if idx % 2 == 0 else "odd"
+                        tree.insert(
+                            "",
+                            tk.END,
+                            iid=str(idx),
+                            values=(display_name, kind_label, entry.remote_path),
+                            tags=(tag,),
+                        )
+                    dlg_state["status_var"].set(
+                        f"当前目录: {requested_dir} · 共 {len(entries)} 项（双击目录可进入）"
+                    )
+                except tk.TclError:
+                    pass
+        elif op_kind == "upload":
+            sess_name, local_path, remote_path, ok, detail = payload
+            if ok:
+                self.append_log(
+                    "SUCCESS",
+                    f"[{_format_bjt_clock(self._clock())} BJT] 上传成功 ({sess_name})：{local_path} -> {remote_path} | {detail}",
+                )
+                if dlg_state is not None:
+                    win = dlg_state["win"]
+                    try:
+                        if win.winfo_exists():
+                            dlg_state["status_var"].set(
+                                f"上传成功：{Path(local_path).name}"
+                            )
+                            refresh_fn = dlg_state.get("refresh_fn")
+                            if callable(refresh_fn):
+                                refresh_fn()
+                    except tk.TclError:
+                        pass
+            else:
+                detail_msg = ssh_helper.append_remediation(detail, detail)
+                self.append_log(
+                    "ERROR",
+                    f"[{_format_bjt_clock(self._clock())} BJT] 上传失败 ({sess_name})：{detail_msg}",
+                )
+                if dlg_state is not None:
+                    win = dlg_state["win"]
+                    try:
+                        if win.winfo_exists():
+                            dlg_state["status_var"].set(f"上传失败：{detail}")
+                    except tk.TclError:
+                        pass
+        elif op_kind == "download":
+            sess_name, remote_path, local_path, ok, detail = payload
+            if ok:
+                self.append_log(
+                    "SUCCESS",
+                    f"[{_format_bjt_clock(self._clock())} BJT] 下载成功 ({sess_name})：{remote_path} -> {local_path} | {detail}",
+                )
+                if dlg_state is not None:
+                    win = dlg_state["win"]
+                    try:
+                        if win.winfo_exists():
+                            dlg_state["status_var"].set(
+                                f"已保存：{Path(local_path).name}"
+                            )
+                    except tk.TclError:
+                        pass
+            else:
+                detail_msg = ssh_helper.append_remediation(detail, detail)
+                self.append_log(
+                    "ERROR",
+                    f"[{_format_bjt_clock(self._clock())} BJT] 下载失败 ({sess_name})：{detail_msg}",
+                )
+                if dlg_state is not None:
+                    win = dlg_state["win"]
+                    try:
+                        if win.winfo_exists():
+                            dlg_state["status_var"].set(f"下载失败：{detail}")
+                    except tk.TclError:
+                        pass
+        elif op_kind == "remove":
+            sess_name, remote_path, ok, detail = payload
+            if ok:
+                self.append_log(
+                    "SUCCESS",
+                    f"[{_format_bjt_clock(self._clock())} BJT] 已删除远程文件 ({sess_name})：{remote_path} | {detail}",
+                )
+                if dlg_state is not None:
+                    win = dlg_state["win"]
+                    try:
+                        if win.winfo_exists():
+                            dlg_state["status_var"].set(f"已删除：{remote_path}")
+                            refresh_fn = dlg_state.get("refresh_fn")
+                            if callable(refresh_fn):
+                                refresh_fn()
+                    except tk.TclError:
+                        pass
+            else:
+                detail_msg = ssh_helper.append_remediation(detail, detail)
+                self.append_log(
+                    "ERROR",
+                    f"[{_format_bjt_clock(self._clock())} BJT] 删除失败 ({sess_name})：{detail_msg}",
+                )
+                if dlg_state is not None:
+                    win = dlg_state["win"]
+                    try:
+                        if win.winfo_exists():
+                            dlg_state["status_var"].set(f"删除失败：{detail}")
+                    except tk.TclError:
+                        pass
+
+    def open_vscode_ssh_dialog(self) -> tk.Toplevel | None:
+        """Open a non-modal VS Code Remote-SSH config & port-forwarding dialog."""
+        if self._closing:
+            return None
+        session = self._get_selected_session()
+        if session is None:
+            self.append_log(
+                "WARN",
+                f"[{_format_bjt_clock(self._clock())} BJT] 请先在列表中选择一个活跃会话。",
+            )
+            return None
+        if not session.name or session.name == "?":
+            err_msg = ssh_helper.append_remediation(
+                "孤儿会话 ([?]) 没有本地会话名称，无法生成 VS Code Remote-SSH 配置。",
+                context="probe",
+            )
+            self.append_log(
+                "ERROR",
+                f"[{_format_bjt_clock(self._clock())} BJT] {err_msg}",
+            )
+            return None
+
+        raw_bin = self.colab_bin_var.get().strip() or "colab"
+        colab_cmd = _APP_DIR / "colab.cmd"
+        if raw_bin == "colab" and colab_cmd.is_file():
+            effective_bin = str(colab_cmd)
+        else:
+            effective_bin = grabber.resolve_colab_bin(raw_bin) or raw_bin
+        _, _, opts = self._build_runtime_global_opts()
+
+        identity_path: str | None = None
+        ssh_status = ssh_helper.check_ssh_prerequisites()
+        if ssh_status.pubkey_path:
+            priv_candidate = Path(ssh_status.pubkey_path).with_suffix("")
+            if priv_candidate.is_file():
+                identity_path = str(priv_candidate)
+
+        palette = THEMES[self.current_theme]
+        win = tk.Toplevel(self.root)
+        self._register_dialog(win)
+        win.title(f"VS Code Remote-SSH - {session.name}")
+        win.configure(bg=palette["surface"])
+        win.minsize(600, 420)
+        win.geometry("680x480")
+
+        self._next_file_dialog_id += 1
+        theme_key = self._next_file_dialog_id
+
+        ports_var = tk.StringVar(master=win, value="")
+        remote_dir_var = tk.StringVar(master=win, value="/content")
+        alias_var = tk.StringVar(master=win, value="")
+        status_var = tk.StringVar(master=win, value="")
+
+        frame = ttk.Frame(win, style="Surface.TFrame", padding=(12, 10))
+        frame.pack(fill="both", expand=True)
+        frame.columnconfigure(1, weight=1)
+        frame.rowconfigure(3, weight=1)
+
+        info_row = ttk.Frame(frame, style="Surface.TFrame")
+        info_row.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        ttk.Label(
+            info_row,
+            text=f"会话: {session.name} ({session.hardware or '-'})",
+            style="CardTitle.TLabel",
+        ).pack(side="left")
+        ttk.Label(
+            info_row,
+            textvariable=alias_var,
+            style="Muted.TLabel",
+        ).pack(side="right")
+
+        ttk.Label(
+            frame,
+            text="端口转发（如 6006, 8888 或 7860:7860）:",
+            style="Surface.TLabel",
+        ).grid(row=1, column=0, sticky="w", pady=3, padx=(0, 8))
+        ttk.Entry(frame, textvariable=ports_var).grid(
+            row=1, column=1, sticky="ew", pady=3
+        )
+
+        ttk.Label(
+            frame,
+            text="远程工作目录:",
+            style="Surface.TLabel",
+        ).grid(row=2, column=0, sticky="w", pady=3, padx=(0, 8))
+        ttk.Entry(frame, textvariable=remote_dir_var).grid(
+            row=2, column=1, sticky="ew", pady=3
+        )
+
+        preview_wrap = ttk.Frame(frame, style="Surface.TFrame")
+        preview_wrap.grid(row=3, column=0, columnspan=2, sticky="nsew", pady=(6, 6))
+        preview_wrap.columnconfigure(0, weight=1)
+        preview_wrap.rowconfigure(0, weight=1)
+
+        preview_text = tk.Text(
+            preview_wrap,
+            width=72,
+            height=11,
+            wrap="none",
+            undo=False,
+            font=(MONO_FONT_FAMILY, 9),
+            bg=palette["log_bg"],
+            fg=palette["log_fg"],
+            insertbackground=palette["log_fg"],
+            selectbackground=palette["select_bg"],
+            selectforeground=palette["select_fg"],
+            relief="solid",
+            bd=1,
+            padx=8,
+            pady=6,
+            highlightthickness=0,
+        )
+        v_scroll = ttk.Scrollbar(
+            preview_wrap, orient="vertical", command=preview_text.yview
+        )
+        h_scroll = ttk.Scrollbar(
+            preview_wrap, orient="horizontal", command=preview_text.xview
+        )
+        preview_text.configure(
+            yscrollcommand=v_scroll.set, xscrollcommand=h_scroll.set
+        )
+        preview_text.grid(row=0, column=0, sticky="nsew")
+        v_scroll.grid(row=0, column=1, sticky="ns")
+        h_scroll.grid(row=1, column=0, sticky="ew")
+
+        ttk.Label(
+            frame,
+            textvariable=status_var,
+            style="Muted.TLabel",
+            wraplength=640,
+            justify="left",
+        ).grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+
+        btn_row = ttk.Frame(frame, style="Surface.TFrame")
+        btn_row.grid(row=5, column=0, columnspan=2, sticky="ew")
+
+        def _build_entry() -> tuple[str, str] | None:
+            try:
+                spec = ports_var.get().strip()
+                ports = ssh_helper.parse_forward_ports(spec) if spec else []
+                return ssh_helper.build_vscode_ssh_config_entry(
+                    effective_bin,
+                    session.name,
+                    forward_ports=ports,
+                    global_opts=opts,
+                    identity=identity_path,
+                )
+            except (ValueError, OSError) as exc:
+                try:
+                    if win.winfo_exists():
+                        status_var.set(f"配置生成提示：{exc}")
+                except tk.TclError:
+                    pass
+                return None
+
+        def _refresh_preview(*_args: object) -> None:
+            if self._closing:
+                return
+            entry = _build_entry()
+            if entry is None:
+                return
+            alias, block = entry
+            try:
+                if not win.winfo_exists():
+                    return
+                alias_var.set(f"Host 别名: {alias}")
+                preview_text.configure(state="normal")
+                preview_text.delete("1.0", tk.END)
+                preview_text.insert("1.0", block)
+                preview_text.configure(state="disabled")
+                if status_var.get().startswith("配置生成提示："):
+                    status_var.set(
+                        "就绪：可复制配置、写入 ~/.ssh/config 或直接用 VS Code 打开。"
+                    )
+            except tk.TclError:
+                pass
+
+        def _copy_config() -> None:
+            entry = _build_entry()
+            if entry is None:
+                msg = status_var.get() or "端口转发格式无效，无法生成 SSH 配置。"
+                self.append_log(
+                    "WARN",
+                    f"[{_format_bjt_clock(self._clock())} BJT] {msg}",
+                )
+                return
+            alias, block = entry
+            if self.copy_text_to_clipboard(block):
+                msg = f"已复制 VS Code SSH 配置 ({alias}) 到剪贴板。"
+                self.append_log(
+                    "SUCCESS",
+                    f"[{_format_bjt_clock(self._clock())} BJT] {msg}",
+                )
+                try:
+                    if win.winfo_exists():
+                        status_var.set(msg)
+                except tk.TclError:
+                    pass
+
+        def _write_ssh_config() -> None:
+            entry = _build_entry()
+            if entry is None:
+                msg = status_var.get() or "端口转发格式无效，无法写入 SSH 配置。"
+                self.append_log(
+                    "WARN",
+                    f"[{_format_bjt_clock(self._clock())} BJT] {msg}",
+                )
+                return
+            alias, block = entry
+            try:
+                ok, cfg_path, detail = ssh_helper.upsert_ssh_config_block(alias, block)
+            except Exception as exc:
+                ok, cfg_path, detail = False, Path("~/.ssh/config"), str(exc)
+            if ok:
+                msg = f"已写入 SSH 配置 ({alias}) 至 {cfg_path}：{detail}"
+                self.append_log(
+                    "SUCCESS",
+                    f"[{_format_bjt_clock(self._clock())} BJT] {msg}",
+                )
+                try:
+                    if win.winfo_exists():
+                        status_var.set(msg)
+                except tk.TclError:
+                    pass
+            else:
+                err_msg = ssh_helper.append_remediation(detail, detail)
+                self.append_log(
+                    "ERROR",
+                    f"[{_format_bjt_clock(self._clock())} BJT] 写入 ~/.ssh/config 失败：{err_msg}",
+                )
+                try:
+                    if win.winfo_exists():
+                        status_var.set(f"写入失败：{detail}")
+                except tk.TclError:
+                    pass
+
+        def _open_in_vscode() -> None:
+            entry = _build_entry()
+            if entry is None:
+                msg = status_var.get() or "端口转发格式无效，无法打开 VS Code。"
+                self.append_log(
+                    "WARN",
+                    f"[{_format_bjt_clock(self._clock())} BJT] {msg}",
+                )
+                return
+            alias, block = entry
+            try:
+                ok, _cfg_path, detail = ssh_helper.upsert_ssh_config_block(alias, block)
+            except Exception as exc:
+                ok, detail = False, str(exc)
+            if not ok:
+                err_msg = ssh_helper.append_remediation(detail, detail)
+                self.append_log(
+                    "ERROR",
+                    f"[{_format_bjt_clock(self._clock())} BJT] 写入 ~/.ssh/config 失败：{err_msg}",
+                )
+                try:
+                    if win.winfo_exists():
+                        status_var.set(f"写入配置失败：{detail}")
+                except tk.TclError:
+                    pass
+                return
+
+            remote_dir = remote_dir_var.get().strip() or "/content"
+            try:
+                launch_ok, launch_msg = ssh_helper.launch_vscode_remote_ssh(
+                    alias, remote_dir=remote_dir
+                )
+            except Exception as exc:
+                launch_ok, launch_msg = False, str(exc)
+
+            if launch_ok:
+                msg = f"已拉起 VS Code Remote-SSH 连接 {alias} ({remote_dir})：{launch_msg}"
+                self.append_log(
+                    "SUCCESS",
+                    f"[{_format_bjt_clock(self._clock())} BJT] {msg}",
+                )
+                try:
+                    if win.winfo_exists():
+                        status_var.set(msg)
+                except tk.TclError:
+                    pass
+            else:
+                err_msg = ssh_helper.append_remediation(launch_msg, launch_msg)
+                self.append_log(
+                    "ERROR",
+                    f"[{_format_bjt_clock(self._clock())} BJT] 启动 VS Code 失败：{err_msg}",
+                )
+                try:
+                    if win.winfo_exists():
+                        status_var.set(f"启动 VS Code 失败：{launch_msg}")
+                except tk.TclError:
+                    pass
+
+        ports_trace_id = ports_var.trace_add("write", _refresh_preview)
+
+        def _update_theme(pal: dict[str, Any]) -> None:
+            if not win.winfo_exists():
+                return
+            win.configure(bg=pal["surface"])
+            preview_text.configure(
+                bg=pal["log_bg"],
+                fg=pal["log_fg"],
+                insertbackground=pal["log_fg"],
+                selectbackground=pal["select_bg"],
+                selectforeground=pal["select_fg"],
+            )
+
+        self._dialog_theme_updaters[theme_key] = _update_theme
+
+        def _on_destroy(event: tk.Event[Any]) -> None:
+            if event.widget is win:
+                self._dialog_theme_updaters.pop(theme_key, None)
+                try:
+                    ports_var.trace_remove("write", ports_trace_id)
+                except tk.TclError:
+                    pass
+
+        win.bind("<Destroy>", _on_destroy, add="+")
+
+        ttk.Button(
+            btn_row,
+            text="复制配置",
+            style="Small.TButton",
+            command=_copy_config,
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            btn_row,
+            text="写入 ~/.ssh/config",
+            style="Small.TButton",
+            command=_write_ssh_config,
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            btn_row,
+            text="用 VS Code 打开",
+            style="Accent.TButton",
+            command=_open_in_vscode,
+        ).pack(side="left")
+        ttk.Button(
+            btn_row, text="关闭", style="Small.TButton", command=win.destroy
+        ).pack(side="right")
+
+        _refresh_preview()
+        if not ssh_status.pubkey_path:
+            status_var.set(
+                "提示：尚未检测到 Ed25519/ECDSA 公钥，可先在主界面点击「SSH 密钥」生成；配置仍可预览或写入。"
+            )
+        else:
+            status_var.set(
+                "就绪：可复制配置、写入 ~/.ssh/config 或直接用 VS Code 打开。"
+            )
+        return win
+
+    def export_selected_session_log_action(
+        self, dest_path: Path | str | None = None
+    ) -> bool:
+        """Export CLI execution history of the selected session via `ops.export_session_log`."""
+        session = self._get_selected_session()
+        if session is None:
+            self.append_log(
+                "WARN",
+                f"[{_format_bjt_clock(self._clock())} BJT] 请先在列表中选择一个活跃会话。",
+            )
+            return False
+        if not session.name or session.name == "?":
+            err_msg = ssh_helper.append_remediation(
+                "孤儿会话 ([?]) 没有本地会话名称，无法导出执行历史。",
+                context="probe",
+            )
+            self.append_log(
+                "ERROR",
+                f"[{_format_bjt_clock(self._clock())} BJT] {err_msg}",
+            )
+            return False
+
+        resolved_bin, env, opts = self._resolve_effective_bin()
+        if resolved_bin is None:
+            raw_bin = self.colab_bin_var.get().strip() or "colab"
+            err_msg = ssh_helper.append_remediation(
+                f"未找到可执行文件 '{raw_bin}'。"
+            )
+            self.append_log(
+                "ERROR",
+                f"[{_format_bjt_clock(self._clock())} BJT] {err_msg}",
+            )
+            return False
+
+        target_path: Path | str | None = dest_path
+        if target_path is None:
+            safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", session.name).strip("._") or "session"
+            chosen = filedialog.asksaveasfilename(
+                parent=self.root,
+                title=f"导出会话执行历史 ({session.name})",
+                defaultextension=".ipynb",
+                initialfile=f"{safe_name}_history.ipynb",
+                filetypes=[
+                    ("Jupyter Notebook", "*.ipynb"),
+                    ("Markdown 文档", "*.md"),
+                    ("纯文本日志", "*.txt"),
+                    ("JSON Lines", "*.jsonl"),
+                    ("所有文件", "*.*"),
+                ],
+            )
+            if not chosen:
+                return False
+            target_path = chosen
+
+        dest = Path(target_path)
+        sess_name = session.name
+
+        def _task() -> None:
+            try:
+                ok, detail = ops.export_session_log(
+                    resolved_bin,
+                    sess_name,
+                    dest,
+                    env,
+                    opts,
+                    runner=self._runner,
+                    stop_event=self._op_stop_event,
+                )
+            except Exception as exc:
+                ok, detail = False, str(exc)
+            self._enqueue_event(
+                ("export_session_log_result", (sess_name, str(dest), ok, detail))
+            )
+
+        return self._run_io_task(
+            _task,
+            name="colab-export-session-log",
+            task_key="export_selected_session_log_action",
         )
 
     # ------------------------------------------------------------------
@@ -5689,6 +8108,7 @@ class ColabAutoApp:
         )
         if not sess_name or sess_name == "?":
             return
+        self._record_session_observation(sess_name, result.gpu)
         already_listed = any(
             s.name == sess_name
             or (bool(result.endpoint) and s.endpoint == result.endpoint)
@@ -5707,6 +8127,8 @@ class ColabAutoApp:
                     ),
                 ]
             )
+        else:
+            self._refresh_monitor_status_label()
         use_stagger = self._runner is subprocess.run
         keep_alive_enabled = bool(self.enable_keep_alive_var.get())
         idle_guard_enabled = bool(self.enable_idle_guard_var.get())
@@ -5722,6 +8144,25 @@ class ColabAutoApp:
                 endpoint=result.endpoint,
                 hardware=result.gpu,
                 initial_delay_sec=ig_delay,
+            )
+
+        # 抢卡成功后，如勾选「独立调试展示窗口」且处于内核执行模式，自动弹出独立调试窗实时承接输出
+        cur_mode = self._label_to_key(
+            self.auto_run_mode_label_var.get(), cfg_mod.AUTO_RUN_MODE_LABELS, "kernel"
+        )
+        if (
+            bool(self.auto_run_debug_window_var.get())
+            and self.show_popups
+            and cur_mode in ("kernel", "both")
+        ):
+            auto_run_on = bool(self.auto_run_notebook_var.get())
+            if auto_run_on:
+                self._active_autorun_session = sess_name
+            self.open_kernel_debug_window(
+                sess_name,
+                session_url=result.url,
+                auto_running=auto_run_on,
+                start_immediately=False,
             )
 
     def _show_success_popup(self, result: grabber.GrabSuccess) -> None:
@@ -5773,12 +8214,23 @@ class ColabAutoApp:
 
         btns = ttk.Frame(frame, style="Surface.TFrame")
         btns.pack(fill="x")
+        if result.session_name and result.session_name != "?":
+            sess_val = result.session_name
+            url_hint = result.url
+            ttk.Button(
+                btns,
+                text="📋 笔记状态与控制台",
+                style="Accent.TButton",
+                command=lambda: self.open_kernel_debug_window(
+                    sess_val, session_url=url_hint, auto_running=False
+                ),
+            ).pack(side="left", padx=(0, 6))
         if result.url:
             url_val = result.url
             ttk.Button(
                 btns,
-                text="浏览器打开",
-                style="Accent.TButton",
+                text="🌐 打开笔记手动运行",
+                style="Small.TButton",
                 command=lambda: grabber.open_session_in_browser(
                     url_val,
                     opener=self._browser_opener,
@@ -5915,6 +8367,8 @@ class ColabAutoApp:
                         f"[{_format_bjt_clock(self._clock())} BJT] 已释放会话 {target}：{detail}",
                     )
                     if raw_sess_name and raw_sess_name != "?":
+                        self._session_started_at.pop(raw_sess_name, None)
+                        self._session_hardware.pop(raw_sess_name, None)
                         if self._keep_alive_session == raw_sess_name:
                             self.stop_keep_alive(silent=True)
                         if self._idle_guard_session == raw_sess_name:
@@ -6038,6 +8492,35 @@ class ColabAutoApp:
                 elif state == "keep_alive_stopped":
                     self._keep_alive_status_text = "保活已停止"
                     self._refresh_monitor_status_label()
+                    res = payload.get("result")
+                    kernel_status = (
+                        getattr(res, "kernel_status", "") if res is not None else ""
+                    )
+                    if kernel_status == "NOT_FOUND" and not self._closing:
+                        sess_name = (
+                            getattr(res, "session_name", "")
+                            or self._keep_alive_session
+                            or ""
+                        )
+                        if sess_name:
+                            self._session_started_at.pop(sess_name, None)
+                            self._session_hardware.pop(sess_name, None)
+                            if self._idle_guard_session == sess_name:
+                                self.stop_idle_guard(silent=True)
+                        self.refresh_sessions()
+                        if (
+                            bool(self.auto_regrab_on_disconnect_var.get())
+                            and not self._is_grabbing
+                        ):
+                            self.append_log(
+                                "WARN",
+                                f"[{_format_bjt_clock(self._clock())} BJT] 保活确认会话 {sess_name or '-'} 已释放 (NOT_FOUND)，"
+                                "将自动重新拉起抢卡循环...",
+                            )
+                            if self._auto_regrab_after_id is None:
+                                self._auto_regrab_after_id = self._schedule_after(
+                                    500, self._trigger_auto_regrab
+                                )
             elif kind == "keep_alive_alert":
                 _sess_name, _msg = payload
                 self._refresh_monitor_status_label()
@@ -6085,6 +8568,18 @@ class ColabAutoApp:
                 elif state == "idle_guard_skipped":
                     self._idle_guard_status_text = "防空烧跳过(非GPU)"
                     self._refresh_monitor_status_label()
+                elif state == "idle_guard_stopped":
+                    reason = str(payload.get("reason", ""))
+                    self._idle_guard_status_text = (
+                        "防空烧已停止(认证失效)"
+                        if reason == "AUTH_ERROR"
+                        else "防空烧已停止(会话失效)"
+                    )
+                    if reason == "NOT_FOUND" and sess_name:
+                        self._session_started_at.pop(sess_name, None)
+                        self._session_hardware.pop(sess_name, None)
+                        self.refresh_sessions()
+                    self._refresh_monitor_status_label()
             elif kind == "idle_guard_alert":
                 _target, _decision, _sample = payload
                 self._refresh_monitor_status_label()
@@ -6131,7 +8626,11 @@ class ColabAutoApp:
                         f"[{_format_bjt_clock(self._clock())} BJT] 已复制会话 {session_name} 的直连链接：{url}",
                     )
             elif kind == "run_notebook_browser_result":
-                sess_name, autorun_url, err = payload
+                if isinstance(payload, tuple) and len(payload) >= 4:
+                    sess_name, autorun_url, err, reason = payload[:4]
+                else:
+                    sess_name, autorun_url, err = payload
+                    reason = ""
                 if err or not autorun_url:
                     detail_msg = ssh_helper.append_remediation(
                         err or "无法生成链接", err or "", context="run_notebook"
@@ -6139,6 +8638,20 @@ class ColabAutoApp:
                     self.append_log(
                         "ERROR",
                         f"[{_format_bjt_clock(self._clock())} BJT] 生成自动运行链接失败 ({sess_name})：{detail_msg}",
+                    )
+                elif reason == "drive_kernel_fallback":
+                    self.copy_text_to_clipboard(autorun_url)
+                    self.append_log(
+                        "INFO",
+                        f"[{_format_bjt_clock(self._clock())} BJT] [AutoRun] 目标为 Google Drive 链接，"
+                        f"受 drive.file 权限限制无法由内核直接下载；已附加 #colab_auto_run=1 并在浏览器打开会话 {sess_name} 交由油猴脚本运行"
+                        "（请确认浏览器已安装 colab_autorun.user.js；如需无浏览器内核执行，请填写本地 .ipynb 或 /content/drive/... 路径）。",
+                    )
+                    grabber.open_session_in_browser(
+                        autorun_url,
+                        opener=self._browser_opener,
+                        clock=self._clock,
+                        log_callback=self.append_log,
                     )
                 else:
                     copied = self.copy_text_to_clipboard(autorun_url)
@@ -6152,6 +8665,134 @@ class ColabAutoApp:
                             "INFO",
                             f"[{_format_bjt_clock(self._clock())} BJT] [油猴自动运行] 已生成会话 {sess_name} 的 #colab_auto_run=1 链接：{autorun_url}（可搭配油猴脚本或切换「内核直接执行」一键运行）。",
                         )
+            elif kind == "file_mgr_result":
+                dlg_id, op_kind, fm_payload = payload
+                self._handle_file_mgr_event(dlg_id, op_kind, fm_payload)
+            elif kind == "export_session_log_result":
+                sess_name, dest_str, ok, detail = payload
+                if ok:
+                    self.append_log(
+                        "SUCCESS",
+                        f"[{_format_bjt_clock(self._clock())} BJT] 已导出会话 {sess_name} 执行历史至 {dest_str}：{detail}",
+                    )
+                else:
+                    detail_msg = ssh_helper.append_remediation(detail, detail)
+                    self.append_log(
+                        "WARN" if "暂无" in detail_msg else "ERROR",
+                        f"[{_format_bjt_clock(self._clock())} BJT] 导出会话 {sess_name} 执行历史失败：{detail_msg}",
+                    )
+            elif kind == "nb_probe_result":
+                sess_name, snap, quiet = payload
+                merged = dict(self._session_nb_states.get(sess_name) or {})
+                for k in ("status", "status_text", "public_url", "preset_id", "drafting", "model_id", "service", "gpu", "updated_at"):
+                    if snap.get(k):
+                        merged[k] = snap[k]
+                self._session_nb_states[sess_name] = merged
+                self._refresh_notebook_status_strip()
+
+                if sess_name in self._debug_windows:
+                    st_code = str(snap.get("status") or "idle")
+                    st_text = str(snap.get("status_text") or "⚪ 空闲")
+                    bg_map = {"ready": "#059669", "running": "#d97706", "error": "#dc2626", "stopped": "#64748b", "idle": "#475569"}
+                    self._set_debug_window_status(sess_name, st_text, bg_map.get(st_code, "#475569"))
+                    if snap.get("public_url"):
+                        url_v = self._debug_windows[sess_name].get("public_url_var")
+                        if url_v is not None:
+                            url_v.set(str(snap["public_url"]))
+                    if not quiet:
+                        summary_parts = [f"内核={snap.get('kernel_state', 'UNKNOWN')}", f"状态={st_text}"]
+                        if snap.get("preset_id"):
+                            summary_parts.append(f"模板={snap['preset_id']}")
+                        if snap.get("drafting"):
+                            summary_parts.append(f"投机={snap['drafting']}")
+                        if snap.get("gpu"):
+                            summary_parts.append(str(snap["gpu"]))
+                        self._append_debug_window_line(
+                            sess_name,
+                            "SUCCESS" if st_code == "ready" else ("WARN" if st_code == "running" else "INFO"),
+                            f"[{_format_bjt_clock(self._clock())} BJT] [远端探活] " + " | ".join(summary_parts),
+                        )
+                        if snap.get("public_url"):
+                            self._append_debug_window_line(
+                                sess_name, "URL", f"[远端探活] 🌍 外部公网 OpenAI Base URL: {snap['public_url']}"
+                            )
+                        cli_hist = snap.get("cli_history_lines") or []
+                        if cli_hist:
+                            self._append_debug_window_line(sess_name, "INFO", f"─── 从 colab log 恢复历史输出 ({len(cli_hist)} 行) ───")
+                            for hl in cli_hist[-25:]:
+                                self._append_debug_window_line(sess_name, "INFO", hl)
+                        rem_logs = snap.get("remote_logs") or []
+                        if rem_logs:
+                            self._append_debug_window_line(sess_name, "INFO", f"─── 远端服务最新日志 ({len(rem_logs)} 行) ───")
+                            for rl in rem_logs[-15:]:
+                                self._append_debug_window_line(sess_name, "INFO", rl)
+            elif kind == "debug_win_url":
+                sess_name, resolved_u = payload
+                entry = self._debug_windows.get(sess_name)
+                if entry is not None and resolved_u:
+                    entry["session_url"] = resolved_u
+            elif kind == "debug_win_log":
+                sess_name, lvl, line = payload
+                self._record_nb_log_line(sess_name, lvl, line)
+                self._append_debug_window_line(sess_name, lvl, line)
+                # 同步保留关键状态到主日志，关闭反向镜像以避免重复写入
+                if "[AutoRun]" in line or lvl in ("WARN", "ERROR", "SUCCESS"):
+                    self.append_log(lvl, line, _mirror_debug=False)
+            elif kind == "debug_win_done":
+                sess_name, res = payload
+                entry = self._debug_windows.get(sess_name)
+                if entry is not None:
+                    entry["running"] = False
+                    entry["post_grab_auto"] = False
+                if self._active_autorun_session == sess_name:
+                    self._active_autorun_session = None
+                self._flush_dirty_nb_states()
+                if res.ok:
+                    cur_pub = (self._session_nb_states.get(sess_name) or {}).get("public_url") or ""
+                    st_lbl = "🟢 服务在线" if cur_pub else "✅ 执行完成"
+                    saved_now = nb_runner.save_session_nb_state(
+                        sess_name,
+                        {"status": "ready", "status_text": st_lbl},
+                        store_path=self._nb_state_store_path,
+                    )
+                    if saved_now:
+                        self._session_nb_states[sess_name] = saved_now
+                        self._refresh_notebook_status_strip()
+                    self._set_debug_window_status(sess_name, st_lbl, "#059669")
+                    self._append_debug_window_line(
+                        sess_name,
+                        "SUCCESS",
+                        f"[{_format_bjt_clock(self._clock())} BJT] ✅ 内核直接执行完成：{res.detail}",
+                    )
+                    self.append_log(
+                        "SUCCESS",
+                        f"[{_format_bjt_clock(self._clock())} BJT] 内核调试执行完成 ({sess_name})：{res.detail}",
+                    )
+                else:
+                    stopped = "已收到停止信号" in (res.detail or "")
+                    st_lbl = "⏹ 已手动停止" if stopped else "❌ 执行失败"
+                    saved_now = nb_runner.save_session_nb_state(
+                        sess_name,
+                        {"status": "stopped" if stopped else "error", "status_text": st_lbl},
+                        store_path=self._nb_state_store_path,
+                    )
+                    if saved_now:
+                        self._session_nb_states[sess_name] = saved_now
+                        self._refresh_notebook_status_strip()
+                    self._set_debug_window_status(
+                        sess_name,
+                        st_lbl,
+                        "#64748b" if stopped else "#dc2626",
+                    )
+                    self._append_debug_window_line(
+                        sess_name,
+                        "WARN" if stopped else "ERROR",
+                        f"[{_format_bjt_clock(self._clock())} BJT] {'⏹' if stopped else '❌'} {res.detail}",
+                    )
+                    self.append_log(
+                        "WARN" if stopped else "ERROR",
+                        f"[{_format_bjt_clock(self._clock())} BJT] 内核调试执行未完成 ({sess_name})：{res.detail}",
+                    )
             elif kind == "run_notebook_result":
                 sess_name, res, mode, autorun_url = payload
                 if res.ok:
@@ -6188,6 +8829,12 @@ class ColabAutoApp:
             elif kind == "grab_finished":
                 self._is_grabbing = False
                 self._grab_thread = None
+                self._active_autorun_session = None
+                for entry in self._debug_windows.values():
+                    if entry.get("post_grab_auto"):
+                        entry["running"] = False
+                        entry["post_grab_auto"] = False
+                self._flush_dirty_nb_states()
                 try:
                     self.start_stop_btn.configure(
                         text="▶ 开始抢卡", style="Accent.TButton"
@@ -6274,6 +8921,11 @@ class ColabAutoApp:
             self.clock_var.set(f"北京时间 {_format_bjt_clock(self._clock())}")
         except tk.TclError:
             return
+        if self._session_started_at:
+            try:
+                self._refresh_monitor_status_label()
+            except tk.TclError:
+                pass
         self._schedule_clock_tick()
 
     def _next_event_poll_delay_ms(self) -> int:
@@ -6320,6 +8972,12 @@ class ColabAutoApp:
             self._keep_alive_stop_event.set()
         if self._idle_guard_stop_event is not None:
             self._idle_guard_stop_event.set()
+        for entry in list(self._debug_windows.values()):
+            stop_evt = entry.get("stop_evt")
+            if stop_evt is not None:
+                stop_evt.set()
+        self._active_autorun_session = None
+        self._flush_dirty_nb_states()
         self._drain_clipboard_waiters()
 
         if self._runner is not subprocess.run:
@@ -6330,6 +8988,15 @@ class ColabAutoApp:
             ):
                 if th is not None and th.is_alive():
                     th.join(timeout=1.0)
+
+        self._cancel_cli_preview_refresh()
+        if self._auto_regrab_after_id is not None:
+            try:
+                self.root.after_cancel(self._auto_regrab_after_id)
+            except tk.TclError:
+                pass
+            self._after_ids.discard(self._auto_regrab_after_id)
+            self._auto_regrab_after_id = None
 
         for aid in list(self._after_ids):
             try:
@@ -6354,6 +9021,9 @@ class ColabAutoApp:
             except tk.TclError:
                 pass
         self._open_dialogs.clear()
+        self._file_dialogs.clear()
+        self._debug_windows.clear()
+        self._dialog_theme_updaters.clear()
 
         for tab in self._scrollable_tabs:
             tab._unbind_wheel()
@@ -6361,6 +9031,8 @@ class ColabAutoApp:
         self._drain_clipboard_waiters()
 
         self._sessions.clear()
+        self._session_started_at.clear()
+        self._session_hardware.clear()
         self._log_entries.clear()
         with self._inflight_lock:
             self._inflight_tasks.clear()

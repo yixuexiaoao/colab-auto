@@ -272,6 +272,11 @@ class GrabberConfig:
     gpu_cooldown_sec: float = 300.0
     max_attempts_per_hour: int = 60
 
+    # 断连恢复与自动运行容错
+    auto_regrab_on_disconnect: bool = False
+    auto_run_continue_on_error: bool = False
+    auto_run_debug_window: bool = True
+
 
 def _dedup_preserve(items: Sequence[str]) -> list[str]:
     seen: set[str] = set()
@@ -394,6 +399,9 @@ def normalize_config(cfg: GrabberConfig) -> GrabberConfig:
         ),
         anti_flag_guard=bool(cfg.anti_flag_guard),
         adaptive_backoff=bool(cfg.adaptive_backoff),
+        auto_regrab_on_disconnect=bool(cfg.auto_regrab_on_disconnect),
+        auto_run_continue_on_error=bool(cfg.auto_run_continue_on_error),
+        auto_run_debug_window=bool(cfg.auto_run_debug_window),
     )
 
 
@@ -947,6 +955,10 @@ def to_cli_args(cfg: GrabberConfig) -> list[str]:
         args.extend(["--auto-run-file", cleaned.auto_run_notebook_path])
     if cleaned.auto_run_timeout != 300.0:
         args.extend(["--auto-run-timeout", f"{cleaned.auto_run_timeout:g}"])
+    if cleaned.auto_regrab_on_disconnect:
+        args.append("--auto-regrab")
+    if cleaned.auto_run_continue_on_error:
+        args.append("--auto-run-continue-on-error")
 
     return args
 

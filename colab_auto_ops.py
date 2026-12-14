@@ -7,7 +7,7 @@ GUI, and automated tests share identical subprocess and logging conventions.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 import importlib.util
 import json
 import math
@@ -358,7 +358,7 @@ def _exec_ops_command(
     cmd: list[str] | tuple[str, ...],
     *,
     env: Mapping[str, str],
-    timeout: float,
+    timeout: float | None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     input_text: str | None = None,
     stop_event: threading.Event | None = None,
@@ -383,7 +383,7 @@ def _exec_ops_command(
 
 def _runner_kwargs(
     env: Mapping[str, str],
-    timeout: float,
+    timeout: float | None,
     runner: object,
 ) -> dict[str, object]:
     """Build subprocess kwargs matching `colab_gpu_grabber.py` no-window rules."""
@@ -404,7 +404,7 @@ def _runner_kwargs(
 
 def _runner_kwargs_with_input(
     env: Mapping[str, str],
-    timeout: float,
+    timeout: float | None,
     runner: object,
     input_text: str,
 ) -> dict[str, object]:
@@ -857,6 +857,60 @@ def _redact_proxy_token(text: str, proxy_token: str) -> str:
 
 
 _SSH_OPS_LOCK = threading.Lock()
+_SSH_COOLDOWN_MAX_SESSIONS = 64
+_SSH_COOLDOWN_STREAK_THRESHOLD = 2
+_SSH_COOLDOWN_SECONDS = 180.0
+_SSH_COOLDOWN_LOCK = threading.Lock()
+_SSH_FAIL_STREAK: dict[str, int] = {}
+_SSH_SKIP_UNTIL: dict[str, float] = {}
+
+
+def reset_ssh_telemetry_cooldown(session_name: str | None = None) -> None:
+    """Clear SSH telemetry failure streak / cooldown (all sessions or a specific session)."""
+    with _SSH_COOLDOWN_LOCK:
+        if session_name is None:
+            _SSH_FAIL_STREAK.clear()
+            _SSH_SKIP_UNTIL.clear()
+            return
+        key = session_name.strip() if isinstance(session_name, str) else ""
+        if key:
+            _SSH_FAIL_STREAK.pop(key, None)
+            _SSH_SKIP_UNTIL.pop(key, None)
+
+
+def _is_ssh_telemetry_in_cooldown(session_name: str) -> bool:
+    now_ts = time.monotonic()
+    with _SSH_COOLDOWN_LOCK:
+        skip_until = _SSH_SKIP_UNTIL.get(session_name, 0.0)
+        if skip_until <= 0.0:
+            return False
+        if now_ts < skip_until:
+            return True
+        _SSH_SKIP_UNTIL.pop(session_name, None)
+        return False
+
+
+def _record_ssh_telemetry_success(session_name: str) -> None:
+    with _SSH_COOLDOWN_LOCK:
+        _SSH_FAIL_STREAK.pop(session_name, None)
+        _SSH_SKIP_UNTIL.pop(session_name, None)
+
+
+def _record_ssh_telemetry_failure(session_name: str) -> None:
+    now_ts = time.monotonic()
+    with _SSH_COOLDOWN_LOCK:
+        streak = _SSH_FAIL_STREAK.pop(session_name, 0) + 1
+        _SSH_FAIL_STREAK[session_name] = streak
+        while len(_SSH_FAIL_STREAK) > _SSH_COOLDOWN_MAX_SESSIONS:
+            oldest_key = next(iter(_SSH_FAIL_STREAK))
+            _SSH_FAIL_STREAK.pop(oldest_key, None)
+            _SSH_SKIP_UNTIL.pop(oldest_key, None)
+        if streak >= _SSH_COOLDOWN_STREAK_THRESHOLD:
+            _SSH_SKIP_UNTIL.pop(session_name, None)
+            _SSH_SKIP_UNTIL[session_name] = now_ts + _SSH_COOLDOWN_SECONDS
+            while len(_SSH_SKIP_UNTIL) > _SSH_COOLDOWN_MAX_SESSIONS:
+                oldest_key = next(iter(_SSH_SKIP_UNTIL))
+                _SSH_SKIP_UNTIL.pop(oldest_key, None)
 
 
 def _acquire_ssh_lock(
@@ -877,15 +931,32 @@ def _acquire_ssh_lock(
             return False
 
 
-def _read_local_session_proxy_info(
+def _parse_iso_expiry_utc(raw_value: object) -> datetime | None:
+    if not isinstance(raw_value, str):
+        return None
+    text = raw_value.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = f"{text[:-1]}+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _read_local_session_proxy_info_with_expiry(
     session_name: str,
     cli_config_path: str | None = None,
     *,
     retry_attempts: int = 3,
     retry_delay: float = 0.08,
     sleep_fn: Callable[[float], None] = time.sleep,
-) -> tuple[str, str, str | None] | None:
-    """Read `(proxy_url, proxy_token, kernel_id)` for `session_name` from colab-cli store."""
+) -> tuple[str, str, str | None, datetime | None] | None:
+    """Read `(proxy_url, proxy_token, kernel_id, expires_at)` for `session_name` from colab-cli store."""
     target = session_name.strip() if isinstance(session_name, str) else ""
     if not target or target == "?":
         return None
@@ -919,6 +990,29 @@ def _read_local_session_proxy_info(
         return None
     raw_kid = entry.get("kernel_id")
     kernel_id = str(raw_kid).strip() if isinstance(raw_kid, str) and raw_kid.strip() else None
+    expires_at = _parse_iso_expiry_utc(entry.get("token_expires_at"))
+    return proxy_url, proxy_token, kernel_id, expires_at
+
+
+def _read_local_session_proxy_info(
+    session_name: str,
+    cli_config_path: str | None = None,
+    *,
+    retry_attempts: int = 3,
+    retry_delay: float = 0.08,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[str, str, str | None] | None:
+    """Read `(proxy_url, proxy_token, kernel_id)` for `session_name` from colab-cli store."""
+    info = _read_local_session_proxy_info_with_expiry(
+        session_name,
+        cli_config_path,
+        retry_attempts=retry_attempts,
+        retry_delay=retry_delay,
+        sleep_fn=sleep_fn,
+    )
+    if info is None:
+        return None
+    proxy_url, proxy_token, kernel_id, _expires_at = info
     return proxy_url, proxy_token, kernel_id
 
 
@@ -1218,6 +1312,51 @@ def probe_session_health(
         )
 
     start_ts = time.monotonic()
+    if (
+        check_ssh
+        and prefer_proxy
+        and proxy_probe_fn is None
+        and runner is subprocess.run
+        and _should_use_ssh_wrapper(colab_bin)
+    ):
+        cli_cfg = global_opts.config if global_opts is not None else None
+        fast_info = _read_local_session_proxy_info_with_expiry(target, cli_cfg)
+        if fast_info is not None:
+            proxy_url, proxy_token, kernel_id, expires_at = fast_info
+            if (
+                expires_at is not None
+                and (expires_at - datetime.now(timezone.utc)).total_seconds() >= 360.0
+            ):
+                proxy_ok, proxy_state, _proxy_detail = _probe_runtime_proxy_kernels(
+                    proxy_url,
+                    proxy_token,
+                    kernel_id=kernel_id,
+                    timeout=min(max(1.0, float(timeout)), 15.0),
+                    ping_sessions=True,
+                    retries=1,
+                    stop_event=stop_event,
+                )
+                if proxy_ok:
+                    latency_ms = max(0, int(round((time.monotonic() - start_ts) * 1000)))
+                    return _build_proxy_health_result(
+                        target,
+                        proxy_state,
+                        proxy_state,
+                        latency_ms,
+                        suffix="（直连代理快路径）",
+                    )
+                if stop_event is not None and stop_event.is_set():
+                    latency_ms = max(0, int(round((time.monotonic() - start_ts) * 1000)))
+                    return SessionHealthResult(
+                        session_name=target,
+                        status_ok=False,
+                        ssh_ok=None,
+                        latency_ms=latency_ms,
+                        kernel_status="CANCELLED",
+                        detail="探针已取消",
+                        probe_channel="status",
+                    )
+
     status_cmd = grabber.build_colab_cmd(colab_bin, ["status", "-s", target], global_opts)
     try:
         proc = _exec_ops_command(
@@ -1964,7 +2103,26 @@ def query_gpu_telemetry(
     prereq = ssh_helper.check_ssh_prerequisites() if runner is subprocess.run else None
     try_ssh = True if prereq is None else prereq.ready
 
-    if try_ssh:
+    ssh_in_cooldown = try_ssh and _is_ssh_telemetry_in_cooldown(target)
+    pre_proxy_res: tuple[bool, str, str] | None = None
+    if ssh_in_cooldown and can_use_proxy:
+        pre_proxy_res = _probe_session_via_proxy(
+            target,
+            global_opts,
+            timeout=min(max(1.0, float(timeout)), 12.0),
+            ping_sessions=False,
+            retries=1,
+            stop_event=stop_event,
+            proxy_probe_fn=proxy_probe_fn,
+        )
+        if pre_proxy_res is not None and pre_proxy_res[0] and pre_proxy_res[1] == "BUSY":
+            return (
+                False,
+                None,
+                f"{KERNEL_BUSY_MARKER}: 内核正在运行笔记代码 (BUSY)，SSH 处于失败冷却期，已跳过 SSH 与 colab exec 遥测以免阻塞或干扰笔记",
+            )
+
+    if try_ssh and not ssh_in_cooldown:
         ssh_sub_args = [
             "ssh",
             "-s",
@@ -2002,6 +2160,7 @@ def query_gpu_telemetry(
                 _SSH_OPS_LOCK.release()
 
         if ssh_timeout_exc is not None:
+            _record_ssh_telemetry_failure(target)
             if not can_use_proxy:
                 return False, None, ssh_helper.append_remediation(
                     f"GPU 遥测查询超时 ({timeout:g}s)",
@@ -2028,6 +2187,7 @@ def query_gpu_telemetry(
             if returncode == 0:
                 sample = parse_nvidia_smi_output(stdout, clock=clock)
                 if sample is not None:
+                    _record_ssh_telemetry_success(target)
                     return True, sample, _format_telemetry_summary(sample)
                 if not _is_ssh_fallback_error(0, combined):
                     return False, None, ssh_helper.append_remediation(
@@ -2035,25 +2195,32 @@ def query_gpu_telemetry(
                         combined,
                         context="telemetry",
                     )
+                _record_ssh_telemetry_failure(target)
             elif not _is_ssh_fallback_error(returncode, combined):
                 return False, None, ssh_helper.append_remediation(
                     f"GPU 遥测退出码 {returncode}: {summary}",
                     combined,
                     context="telemetry",
                 )
+            else:
+                _record_ssh_telemetry_failure(target)
 
     if stop_event is not None and stop_event.is_set():
         return False, None, "GPU 遥测已取消"
 
     if can_use_proxy:
-        proxy_res = _probe_session_via_proxy(
-            target,
-            global_opts,
-            timeout=min(max(1.0, float(timeout)), 12.0),
-            ping_sessions=False,
-            retries=1,
-            stop_event=stop_event,
-            proxy_probe_fn=proxy_probe_fn,
+        proxy_res = (
+            pre_proxy_res
+            if pre_proxy_res is not None
+            else _probe_session_via_proxy(
+                target,
+                global_opts,
+                timeout=min(max(1.0, float(timeout)), 12.0),
+                ping_sessions=False,
+                retries=1,
+                stop_event=stop_event,
+                proxy_probe_fn=proxy_probe_fn,
+            )
         )
         if proxy_res is not None and proxy_res[0] and proxy_res[1] == "BUSY":
             return (
@@ -2137,7 +2304,7 @@ def _run_hook_command(
     env: Mapping[str, str],
     global_opts: grabber.GlobalCliOptions | None,
     *,
-    timeout: float,
+    timeout: float | None,
     runner: Callable[..., subprocess.CompletedProcess[str]],
     step_label: str,
     stop_event: threading.Event | None = None,
@@ -2154,8 +2321,9 @@ def _run_hook_command(
             stop_event=stop_event,
         )
     except subprocess.TimeoutExpired:
+        timeout_desc = f" ({timeout:g}s)" if timeout is not None else ""
         return False, ssh_helper.append_remediation(
-            f"{step_label}超时 ({timeout:g}s)",
+            f"{step_label}超时{timeout_desc}",
             context="post_grab",
         )
     except OSError as exc:
@@ -2292,12 +2460,15 @@ def run_post_grab_hooks(
                     clock=clock,
                     log_callback=log_callback,
                 )
+            proc_timeout: float | None = (
+                None if timeout_val <= 0.0 else max(30.0, timeout_val + 30.0)
+            )
             ok, detail = _run_hook_command(
                 colab_bin,
                 ["exec", "-s", target, "-f", str(script_path), "--timeout", f"{timeout_val:g}"],
                 env,
                 global_opts,
-                timeout=max(30.0, timeout_val + 30.0),
+                timeout=proc_timeout,
                 runner=runner,
                 step_label=f"执行初始化{kind_label}",
                 stop_event=stop_event,
@@ -2604,6 +2775,41 @@ def run_idle_guard_loop(
                 )
         elif not ok:
             busy_skip_streak = 0
+            detail_l = (detail or "").lower()
+            is_auth_lost = grabber.has_auth_error(detail)
+            is_session_lost = (
+                "not found" in detail_l
+                or "no active sessions" in detail_l
+                or "appears to be lost" in detail_l
+            )
+            if is_auth_lost or is_session_lost:
+                stop_reason = "AUTH_ERROR" if is_auth_lost else "NOT_FOUND"
+                stop_hint = (
+                    "Colab 认证失效或过期"
+                    if is_auth_lost
+                    else f"会话 {target} 已释放或不存在"
+                )
+                stop_msg = ssh_helper.append_remediation(
+                    f"[防空烧] {stop_hint}，自动停止防空烧守护: {detail}",
+                    detail,
+                    context="telemetry",
+                )
+                grabber.log(
+                    stop_msg,
+                    clock=clock,
+                    level="WARN",
+                    log_callback=log_callback,
+                )
+                _emit_ops_status(
+                    status_callback,
+                    {
+                        "state": "idle_guard_stopped",
+                        "session_name": target,
+                        "reason": stop_reason,
+                        "detail": detail,
+                    },
+                )
+                return 0
             warn_msg = ssh_helper.append_remediation(
                 f"[防空烧] {target} 遥测查询失败: {detail}",
                 detail,
@@ -2848,3 +3054,448 @@ def run_keep_alive_loop(
         if not completed:
             _emit_ops_status(status_callback, {"state": "stopped", "iteration": iteration})
             return 0
+
+
+@dataclass(frozen=True)
+class RemoteFileEntry:
+    """Single file or directory entry returned by `colab ls`."""
+
+    name: str
+    is_dir: bool
+    remote_path: str
+
+
+_COLAB_LS_NOISE_LINES = (
+    "a new version of colab cli is available",
+    "a new version of google-colab-cli is available",
+    "you can run 'colab update",
+    "run 'pip install",
+    "run 'uv tool install",
+    "to silence this check",
+)
+
+
+def _validate_ops_session_name(session_name: str, action_label: str) -> tuple[str | None, str]:
+    target = session_name.strip() if isinstance(session_name, str) else ""
+    if not target or target == "?":
+        return None, ssh_helper.append_remediation(
+            f"会话名无效（孤儿会话 [?] 无法{action_label}）",
+            context="probe",
+        )
+    return target, ""
+
+
+def _build_remote_entry_path(base_remote: str, entry_name: str) -> str:
+    clean_base = base_remote.strip()
+    if clean_base == "/":
+        return f"/{entry_name}"
+    trimmed = clean_base.rstrip("/")
+    if not trimmed:
+        return entry_name
+    return f"{trimmed}/{entry_name}"
+
+
+def list_remote_files(
+    colab_bin: str,
+    session_name: str,
+    env: Mapping[str, str],
+    global_opts: grabber.GlobalCliOptions | None = None,
+    *,
+    remote_path: str = "content",
+    timeout: float = 25.0,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    stop_event: threading.Event | None = None,
+) -> tuple[bool, list[RemoteFileEntry], str]:
+    """List remote files and directories via `colab ls -s <session> <remote_path>`."""
+    target, err_msg = _validate_ops_session_name(session_name, "列出远端文件")
+    if target is None:
+        return False, [], err_msg
+    if stop_event is not None and stop_event.is_set():
+        return False, [], "列出远端文件已取消"
+
+    clean_remote = (
+        remote_path.strip()
+        if isinstance(remote_path, str) and remote_path.strip()
+        else "content"
+    )
+    cmd = grabber.build_colab_cmd(
+        colab_bin, ["ls", "-s", target, clean_remote], global_opts
+    )
+    try:
+        proc = _exec_ops_command(
+            cmd,
+            env=env,
+            timeout=timeout,
+            runner=runner,
+            stop_event=stop_event,
+        )
+    except subprocess.TimeoutExpired:
+        return False, [], ssh_helper.append_remediation(
+            f"列出远端文件超时 ({timeout:g}s)",
+            context="files",
+        )
+    except OSError as exc:
+        return False, [], ssh_helper.append_remediation(
+            f"启动 colab ls 失败: {exc}",
+            str(exc),
+            context="files",
+        )
+
+    if stop_event is not None and stop_event.is_set():
+        return False, [], "列出远端文件已取消"
+
+    returncode = proc.returncode
+    stdout = _tail_text(proc.stdout)
+    stderr = _tail_text(proc.stderr)
+    proc = None
+    combined = f"{stdout}\n{stderr}"
+    summary = grabber._summarize_output(stdout, stderr)
+    if returncode != 0:
+        return False, [], ssh_helper.append_remediation(
+            f"列出远端文件失败 (退出码 {returncode}): {summary}",
+            combined,
+            context="files",
+        )
+    if grabber.has_auth_error(combined):
+        return False, [], ssh_helper.append_remediation(
+            f"Colab 认证失败或已过期: {summary}",
+            combined,
+            context="files",
+        )
+
+    entries: list[RemoteFileEntry] = []
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        lowered = line.lower()
+        if line.startswith("[colab]") or any(
+            noise in lowered for noise in _COLAB_LS_NOISE_LINES
+        ):
+            continue
+        is_dir = line.endswith("/")
+        name = line.rstrip("/")
+        if not name:
+            continue
+        entries.append(
+            RemoteFileEntry(
+                name=name,
+                is_dir=is_dir,
+                remote_path=_build_remote_entry_path(clean_remote, name),
+            )
+        )
+
+    detail = (
+        f"已列出 {clean_remote}（共 {len(entries)} 项）"
+        if entries
+        else f"远端目录 {clean_remote} 为空"
+    )
+    return True, entries, detail
+
+
+def upload_remote_file(
+    colab_bin: str,
+    session_name: str,
+    local_path: Path | str,
+    remote_path: str,
+    env: Mapping[str, str],
+    global_opts: grabber.GlobalCliOptions | None = None,
+    *,
+    timeout: float = 120.0,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    stop_event: threading.Event | None = None,
+) -> tuple[bool, str]:
+    """Upload a local file to the remote Colab session via `colab upload`."""
+    target, err_msg = _validate_ops_session_name(session_name, "上传文件")
+    if target is None:
+        return False, err_msg
+    if stop_event is not None and stop_event.is_set():
+        return False, "上传远端文件已取消"
+
+    local_str = str(local_path).strip() if local_path is not None else ""
+    if not local_str:
+        return False, "本地文件路径不能为空"
+    src = Path(local_str)
+    if not src.is_file():
+        return False, f"本地文件不存在: {src}"
+
+    clean_remote = remote_path.strip() if isinstance(remote_path, str) else ""
+    if not clean_remote:
+        return False, "远端目标路径不能为空"
+    if clean_remote.endswith("/"):
+        clean_remote = f"{clean_remote}{src.name}"
+
+    cmd = grabber.build_colab_cmd(
+        colab_bin, ["upload", "-s", target, str(src), clean_remote], global_opts
+    )
+    try:
+        proc = _exec_ops_command(
+            cmd,
+            env=env,
+            timeout=timeout,
+            runner=runner,
+            stop_event=stop_event,
+        )
+    except subprocess.TimeoutExpired:
+        return False, ssh_helper.append_remediation(
+            f"上传文件超时 ({timeout:g}s)",
+            context="files",
+        )
+    except OSError as exc:
+        return False, ssh_helper.append_remediation(
+            f"启动 colab upload 失败: {exc}",
+            str(exc),
+            context="files",
+        )
+
+    if stop_event is not None and stop_event.is_set():
+        return False, "上传远端文件已取消"
+
+    returncode = proc.returncode
+    stdout = _tail_text(proc.stdout)
+    stderr = _tail_text(proc.stderr)
+    proc = None
+    combined = f"{stdout}\n{stderr}"
+    summary = grabber._summarize_output(stdout, stderr)
+    if returncode == 0 and not grabber.has_auth_error(combined):
+        return True, f"已上传 '{src}' -> '{clean_remote}'"
+    return False, ssh_helper.append_remediation(
+        f"上传远端文件失败 (退出码 {returncode}): {summary}",
+        combined,
+        context="files",
+    )
+
+
+def download_remote_file(
+    colab_bin: str,
+    session_name: str,
+    remote_path: str,
+    local_path: Path | str,
+    env: Mapping[str, str],
+    global_opts: grabber.GlobalCliOptions | None = None,
+    *,
+    timeout: float = 120.0,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    stop_event: threading.Event | None = None,
+) -> tuple[bool, str]:
+    """Download a remote file from the Colab session via `colab download`."""
+    target, err_msg = _validate_ops_session_name(session_name, "下载文件")
+    if target is None:
+        return False, err_msg
+    if stop_event is not None and stop_event.is_set():
+        return False, "下载远端文件已取消"
+
+    clean_remote = remote_path.strip() if isinstance(remote_path, str) else ""
+    if not clean_remote:
+        return False, "远端文件路径不能为空"
+    local_str = str(local_path).strip() if local_path is not None else ""
+    if not local_str:
+        return False, "本地保存路径不能为空"
+
+    dst = Path(local_str)
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return False, f"创建本地保存目录失败 ({dst.parent}): {exc}"
+
+    cmd = grabber.build_colab_cmd(
+        colab_bin, ["download", "-s", target, clean_remote, str(dst)], global_opts
+    )
+    try:
+        proc = _exec_ops_command(
+            cmd,
+            env=env,
+            timeout=timeout,
+            runner=runner,
+            stop_event=stop_event,
+        )
+    except subprocess.TimeoutExpired:
+        return False, ssh_helper.append_remediation(
+            f"下载文件超时 ({timeout:g}s)",
+            context="files",
+        )
+    except OSError as exc:
+        return False, ssh_helper.append_remediation(
+            f"启动 colab download 失败: {exc}",
+            str(exc),
+            context="files",
+        )
+
+    if stop_event is not None and stop_event.is_set():
+        return False, "下载远端文件已取消"
+
+    returncode = proc.returncode
+    stdout = _tail_text(proc.stdout)
+    stderr = _tail_text(proc.stderr)
+    proc = None
+    combined = f"{stdout}\n{stderr}"
+    summary = grabber._summarize_output(stdout, stderr)
+    if returncode != 0 or grabber.has_auth_error(combined):
+        return False, ssh_helper.append_remediation(
+            f"下载远端文件失败 (退出码 {returncode}): {summary}",
+            combined,
+            context="files",
+        )
+    if runner is subprocess.run and not dst.is_file():
+        return False, f"下载命令已结束但未生成本地文件: {dst}"
+    return True, f"已下载 '{clean_remote}' -> '{dst}'"
+
+
+def remove_remote_file(
+    colab_bin: str,
+    session_name: str,
+    remote_path: str,
+    env: Mapping[str, str],
+    global_opts: grabber.GlobalCliOptions | None = None,
+    *,
+    timeout: float = 25.0,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    stop_event: threading.Event | None = None,
+) -> tuple[bool, str]:
+    """Delete a remote file or directory via `colab rm -s <session> <remote_path>`."""
+    target, err_msg = _validate_ops_session_name(session_name, "删除远端文件")
+    if target is None:
+        return False, err_msg
+    if stop_event is not None and stop_event.is_set():
+        return False, "删除远端文件已取消"
+
+    clean_remote = remote_path.strip() if isinstance(remote_path, str) else ""
+    if not clean_remote:
+        return False, "远端路径不能为空"
+
+    cmd = grabber.build_colab_cmd(
+        colab_bin, ["rm", "-s", target, clean_remote], global_opts
+    )
+    try:
+        proc = _exec_ops_command(
+            cmd,
+            env=env,
+            timeout=timeout,
+            runner=runner,
+            stop_event=stop_event,
+        )
+    except subprocess.TimeoutExpired:
+        return False, ssh_helper.append_remediation(
+            f"删除远端文件超时 ({timeout:g}s)",
+            context="files",
+        )
+    except OSError as exc:
+        return False, ssh_helper.append_remediation(
+            f"启动 colab rm 失败: {exc}",
+            str(exc),
+            context="files",
+        )
+
+    if stop_event is not None and stop_event.is_set():
+        return False, "删除远端文件已取消"
+
+    returncode = proc.returncode
+    stdout = _tail_text(proc.stdout)
+    stderr = _tail_text(proc.stderr)
+    proc = None
+    combined = f"{stdout}\n{stderr}"
+    summary = grabber._summarize_output(stdout, stderr)
+    if returncode == 0 and not grabber.has_auth_error(combined):
+        return True, f"已删除远端路径 '{clean_remote}'"
+    return False, ssh_helper.append_remediation(
+        f"删除远端文件失败 (退出码 {returncode}): {summary}",
+        combined,
+        context="files",
+    )
+
+
+def export_session_log(
+    colab_bin: str,
+    session_name: str,
+    dest_path: Path | str,
+    env: Mapping[str, str],
+    global_opts: grabber.GlobalCliOptions | None = None,
+    *,
+    lines: int | None = None,
+    event_type: str | None = None,
+    timeout: float = 30.0,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    stop_event: threading.Event | None = None,
+) -> tuple[bool, str]:
+    """Export CLI session history via `colab log -s <session> [-n lines] [-t event_type] -o <dest>`."""
+    target, err_msg = _validate_ops_session_name(session_name, "导出会话历史")
+    if target is None:
+        return False, err_msg
+    if stop_event is not None and stop_event.is_set():
+        return False, "导出会话历史已取消"
+
+    dest_str = str(dest_path).strip() if dest_path is not None else ""
+    if not dest_str:
+        return False, "导出目标路径不能为空"
+    dest = Path(dest_str)
+
+    if lines is not None:
+        if isinstance(lines, bool) or not isinstance(lines, int) or lines <= 0:
+            return False, "导出行数 lines 必须是大于 0 的整数"
+
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return False, f"创建导出目录失败 ({dest.parent}): {exc}"
+
+    sub_args = ["log", "-s", target]
+    if lines is not None:
+        sub_args.extend(["-n", str(lines)])
+    if isinstance(event_type, str) and event_type.strip():
+        sub_args.extend(["-t", event_type.strip()])
+    sub_args.extend(["-o", str(dest)])
+
+    cmd = grabber.build_colab_cmd(colab_bin, sub_args, global_opts)
+    try:
+        proc = _exec_ops_command(
+            cmd,
+            env=env,
+            timeout=timeout,
+            runner=runner,
+            stop_event=stop_event,
+        )
+    except subprocess.TimeoutExpired:
+        return False, ssh_helper.append_remediation(
+            f"导出会话历史超时 ({timeout:g}s)",
+            context="files",
+        )
+    except OSError as exc:
+        return False, ssh_helper.append_remediation(
+            f"启动 colab log 失败: {exc}",
+            str(exc),
+            context="files",
+        )
+
+    if stop_event is not None and stop_event.is_set():
+        return False, "导出会话历史已取消"
+
+    returncode = proc.returncode
+    stdout = _tail_text(proc.stdout)
+    stderr = _tail_text(proc.stderr)
+    proc = None
+    combined = f"{stdout}\n{stderr}"
+    lowered = combined.lower()
+    summary = grabber._summarize_output(stdout, stderr)
+
+    if returncode != 0:
+        return False, ssh_helper.append_remediation(
+            f"导出会话历史失败 (退出码 {returncode}): {summary}",
+            combined,
+            context="files",
+        )
+    if "no history found" in lowered:
+        return (
+            False,
+            "当前会话暂无 colab exec 执行历史记录（网页直接运行不写入 CLI 历史）",
+        )
+    if "unsupported export format" in lowered:
+        return (
+            False,
+            f"不支持的日志导出格式 '{dest.suffix}'（仅支持 .ipynb / .md / .txt / .jsonl）",
+        )
+    if runner is subprocess.run and not dest.is_file():
+        return (
+            False,
+            "当前会话暂无 colab exec 执行历史记录（网页直接运行不写入 CLI 历史）",
+        )
+    return True, f"已导出会话 {target} 历史记录 -> {dest}"

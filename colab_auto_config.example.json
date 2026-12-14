@@ -86,5 +86,8 @@
   "adaptive_backoff": true,
   "max_backoff_sec": 300.0,
   "gpu_cooldown_sec": 300.0,
-  "max_attempts_per_hour": 60
+  "max_attempts_per_hour": 60,
+  "auto_regrab_on_disconnect": false,
+  "auto_run_continue_on_error": false,
+  "auto_run_debug_window": true
 }

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import io
 import random
 import subprocess
 import sys
@@ -26,13 +27,11 @@ ERROR_KINDS: tuple[str, ...] = (
     "other",
 )
 
-_AUTH_PATTERNS: tuple[str, ...] = (
+_STRONG_AUTH_PATTERNS: tuple[str, ...] = (
     "invalid_grant",
     "refresherror",
     "401 unauthorized",
-    "403 forbidden",
     "http 401",
-    "http 403",
     "unauthenticated",
     "not authenticated",
     "please visit this url",
@@ -45,6 +44,13 @@ _AUTH_PATTERNS: tuple[str, ...] = (
     "认证失败",
     "未登录",
 )
+
+_GENERIC_403_PATTERNS: tuple[str, ...] = (
+    "403 forbidden",
+    "http 403",
+)
+
+_AUTH_PATTERNS: tuple[str, ...] = _STRONG_AUTH_PATTERNS + _GENERIC_403_PATTERNS
 
 _RATE_LIMIT_PATTERNS: tuple[str, ...] = (
     "429",
@@ -95,12 +101,14 @@ def classify_assign_error(detail: str) -> str:
     if not isinstance(detail, str) or not detail.strip():
         return "other"
     lowered = detail.lower()
-    if any(pat in lowered for pat in _AUTH_PATTERNS):
+    if any(pat in lowered for pat in _STRONG_AUTH_PATTERNS):
         return "auth"
     if any(pat in lowered for pat in _NOTEBOOK_CONFLICT_PATTERNS):
         return "notebook_conflict"
     if any(pat in lowered for pat in _RATE_LIMIT_PATTERNS):
         return "rate_limit"
+    if any(pat in lowered for pat in _GENERIC_403_PATTERNS):
+        return "auth"
     if any(pat in lowered for pat in _NOT_ENTITLED_PATTERNS):
         return "not_entitled"
     if any(pat in lowered for pat in _TOO_MANY_SESSIONS_PATTERNS):
@@ -421,7 +429,7 @@ class GrabPacer:
         }
 
 
-def _kill_process_tree(pid: int, proc: subprocess.Popen[str]) -> None:
+def _kill_process_tree(pid: int, proc: subprocess.Popen[Any]) -> None:
     """Best-effort termination of a subprocess and its descendant process tree."""
     if sys.platform == "win32" and pid > 0:
         taskkill_kwargs: dict[str, Any] = {
@@ -448,16 +456,61 @@ def _kill_process_tree(pid: int, proc: subprocess.Popen[str]) -> None:
         pass
 
 
-def _drain_stream_tail(stream: Any, chunks: deque[str], limit: int) -> None:
+def _drain_stream_tail(
+    stream: Any,
+    chunks: deque[str],
+    limit: int,
+    *,
+    stream_name: str = "stdout",
+    on_line: Callable[[str, str], None] | None = None,
+    activity_box: list[float] | None = None,
+) -> None:
     """Continuously drain a text stream while bounding buffered memory to `limit` chars."""
     if stream is None:
         return
     total = 0
+    last_cr_emit = float("-inf")
+    pending_cr_line = ""
     try:
+        use_line_mode = (on_line is not None) or (activity_box is not None)
         while True:
-            chunk = stream.read(8192)
+            chunk = stream.readline() if use_line_mode else stream.read(8192)
             if not chunk:
                 break
+            now_m = time.monotonic()
+            if activity_box is not None:
+                activity_box[0] = now_m
+            if on_line is not None:
+                # 处理含 \r 覆盖刷新的进度条，避免高频刷屏同时保留最新进度
+                norm_chunk = chunk.replace("\r\n", "\n")
+                if "\r" in norm_chunk:
+                    parts = [p for p in norm_chunk.split("\r") if p.strip()]
+                    if parts:
+                        text_line = parts[-1].rstrip("\r\n")
+                        if text_line:
+                            if ("\n" in norm_chunk) or (now_m - last_cr_emit >= 2.0):
+                                pending_cr_line = ""
+                                last_cr_emit = now_m
+                                try:
+                                    on_line(stream_name, text_line)
+                                except Exception:
+                                    pass
+                            else:
+                                pending_cr_line = text_line
+                else:
+                    text_line = norm_chunk.rstrip("\r\n")
+                    if pending_cr_line and pending_cr_line != text_line:
+                        try:
+                            on_line(stream_name, pending_cr_line)
+                        except Exception:
+                            pass
+                        pending_cr_line = ""
+                    if text_line:
+                        pending_cr_line = ""
+                        try:
+                            on_line(stream_name, text_line)
+                        except Exception:
+                            pass
             if limit <= 0:
                 continue
             chunks.append(chunk)
@@ -468,6 +521,12 @@ def _drain_stream_tail(stream: Any, chunks: deque[str], limit: int) -> None:
             if total > limit and len(chunks) == 1:
                 chunks[0] = chunks[0][-limit:]
                 total = len(chunks[0])
+        if on_line is not None and pending_cr_line:
+            try:
+                on_line(stream_name, pending_cr_line)
+            except Exception:
+                pass
+            pending_cr_line = ""
     except (OSError, ValueError, RuntimeError):
         pass
     finally:
@@ -482,38 +541,66 @@ def run_subprocess_managed(
     *,
     env: Mapping[str, str] | None = None,
     timeout: float | None = None,
+    idle_timeout: float | None = None,
     input_text: str | None = None,
     creationflags: int = 0,
     max_output_chars: int = 200_000,
     stop_event: threading.Event | None = None,
+    on_line: Callable[[str, str], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run a command via Popen with bounded output tail, stop_event abort, and tree kill."""
+    """Run a command via Popen with bounded output tail, live line callback, idle timeout, and tree kill."""
     if stop_event is not None and stop_event.is_set():
         return subprocess.CompletedProcess(cmd, -1, "", "")
 
     limit = max(0, int(max_output_chars))
+    use_raw_newline_stream = on_line is not None
     popen_kwargs: dict[str, Any] = {
         "stdin": subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
     }
+    if use_raw_newline_stream:
+        popen_kwargs["bufsize"] = 0
+    else:
+        popen_kwargs.update(
+            {
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "bufsize": 1,
+            }
+        )
     if env is not None:
         popen_kwargs["env"] = dict(env)
     if creationflags:
         popen_kwargs["creationflags"] = int(creationflags)
 
     proc = subprocess.Popen(cmd, **popen_kwargs)
+    stdout_stream = (
+        io.TextIOWrapper(proc.stdout, encoding="utf-8", errors="replace", newline="")
+        if (use_raw_newline_stream and proc.stdout is not None)
+        else proc.stdout
+    )
+    stderr_stream = (
+        io.TextIOWrapper(proc.stderr, encoding="utf-8", errors="replace", newline="")
+        if (use_raw_newline_stream and proc.stderr is not None)
+        else proc.stderr
+    )
     stdout_chunks: deque[str] = deque()
     stderr_chunks: deque[str] = deque()
+    activity_box: list[float] | None = [time.monotonic()] if idle_timeout is not None else None
 
     out_thread = threading.Thread(
-        target=_drain_stream_tail, args=(proc.stdout, stdout_chunks, limit), daemon=True
+        target=_drain_stream_tail,
+        args=(stdout_stream, stdout_chunks, limit),
+        kwargs={"stream_name": "stdout", "on_line": on_line, "activity_box": activity_box},
+        daemon=True,
     )
     err_thread = threading.Thread(
-        target=_drain_stream_tail, args=(proc.stderr, stderr_chunks, limit), daemon=True
+        target=_drain_stream_tail,
+        args=(stderr_stream, stderr_chunks, limit),
+        kwargs={"stream_name": "stderr", "on_line": on_line, "activity_box": activity_box},
+        daemon=True,
     )
     out_thread.start()
     err_thread.start()
@@ -526,7 +613,9 @@ def run_subprocess_managed(
                 return
             try:
                 if input_text:
-                    stdin_pipe.write(input_text)
+                    stdin_pipe.write(
+                        input_text.encode("utf-8") if use_raw_newline_stream else input_text
+                    )
                 stdin_pipe.flush()
             except (BrokenPipeError, OSError, ValueError):
                 pass
@@ -540,8 +629,10 @@ def run_subprocess_managed(
         in_thread.start()
 
     deadline = (time.monotonic() + max(0.0, float(timeout))) if timeout is not None else None
+    idle_limit = max(1.0, float(idle_timeout)) if idle_timeout is not None else None
     poll_step = 0.1
     timed_out = False
+    timed_out_reason: float = float(idle_limit if idle_limit is not None else (timeout or 0.0))
     stopped = False
 
     try:
@@ -550,14 +641,25 @@ def run_subprocess_managed(
                 stopped = True
                 break
 
+            now_m = time.monotonic()
             remaining: float | None = None
             if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
+                rem_hard = deadline - now_m
+                if rem_hard <= 0.0:
                     timed_out = True
+                    timed_out_reason = float(timeout or 0.0)
                     break
+                remaining = rem_hard
 
-            if stop_event is not None:
+            if idle_limit is not None and activity_box is not None:
+                rem_idle = idle_limit - (now_m - activity_box[0])
+                if rem_idle <= 0.0:
+                    timed_out = True
+                    timed_out_reason = idle_limit
+                    break
+                remaining = rem_idle if remaining is None else min(remaining, rem_idle)
+
+            if stop_event is not None or idle_limit is not None:
                 wait_slice = min(poll_step, remaining) if remaining is not None else poll_step
             else:
                 wait_slice = remaining
@@ -566,8 +668,9 @@ def run_subprocess_managed(
                 proc.wait(timeout=wait_slice)
                 break
             except subprocess.TimeoutExpired:
-                if stop_event is None and deadline is not None:
+                if stop_event is None and idle_limit is None and deadline is not None:
                     timed_out = True
+                    timed_out_reason = float(timeout or 0.0)
                     break
                 continue
 
@@ -584,19 +687,25 @@ def run_subprocess_managed(
         err_thread.join(timeout=1.5)
         if in_thread is not None:
             in_thread.join(timeout=0.5)
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
+        for stream in (stdout_stream, stderr_stream, proc.stdin, proc.stdout, proc.stderr):
             if stream is not None:
                 try:
                     stream.close()
                 except (OSError, ValueError, RuntimeError):
                     pass
 
-    out_text = "".join(stdout_chunks)[-limit:] if limit > 0 else ""
-    err_text = "".join(stderr_chunks)[-limit:] if limit > 0 else ""
+    raw_out = "".join(stdout_chunks)
+    raw_err = "".join(stderr_chunks)
+    if use_raw_newline_stream:
+        while "\r\n" in raw_out:
+            raw_out = raw_out.replace("\r\n", "\n")
+        while "\r\n" in raw_err:
+            raw_err = raw_err.replace("\r\n", "\n")
+    out_text = raw_out[-limit:] if limit > 0 else ""
+    err_text = raw_err[-limit:] if limit > 0 else ""
 
     if timed_out:
-        assert timeout is not None
-        raise subprocess.TimeoutExpired(cmd, timeout, output=out_text, stderr=err_text)
+        raise subprocess.TimeoutExpired(cmd, timed_out_reason, output=out_text, stderr=err_text)
 
     rc = proc.returncode if proc.returncode is not None else -1
     return subprocess.CompletedProcess(cmd, rc, out_text, err_text)

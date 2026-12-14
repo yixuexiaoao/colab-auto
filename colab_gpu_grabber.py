@@ -10,6 +10,7 @@ immediately upon allocation, and only runs within configured Beijing Time
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 import inspect
@@ -80,7 +81,14 @@ AUTH_ERROR_PATTERNS = (
     "no valid default credentials",
     "set-up-adc",
 )
-TIMEOUT_ERROR_PATTERNS = ("timed out", "readtimeout")
+TIMEOUT_ERROR_PATTERNS = (
+    "timed out",
+    "readtimeout",
+    "connecttimeout",
+    "timeouterror",
+    "504",
+    "gateway timeout",
+)
 RETRYABLE_ERROR_PATTERNS = (
     "429",
     "502",
@@ -99,10 +107,6 @@ _WINDOWS_VOICE_PS = (
     "$s.Dispose()"
 )
 
-_WINDOWS_TOAST_APP_ID = (
-    r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}"
-    r"\WindowsPowerShell\v1.0\powershell.exe"
-)
 _WINDOWS_NOTIFY_PS = r"""
 $title = $env:COLAB_NOTIFY_TITLE
 $body = $env:COLAB_NOTIFY_BODY
@@ -2361,10 +2365,19 @@ def _redact_webhook_url(url: str) -> str:
     """Redact credentials, path tokens, and query secrets from a webhook URL."""
     if not isinstance(url, str) or not url.strip():
         return "<REDACTED>"
-    parts = urlsplit(url.strip())
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return "<REDACTED>"
     if parts.scheme and parts.netloc:
         host = parts.hostname or parts.netloc.split("@")[-1]
-        port = f":{parts.port}" if parts.port else ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        try:
+            port_val = parts.port
+        except ValueError:
+            port_val = None
+        port = f":{port_val}" if port_val is not None else ""
         return f"{parts.scheme}://{host}{port}/<REDACTED>"
     return "<REDACTED>"
 
@@ -2618,6 +2631,87 @@ def open_existing_session(
     return 0
 
 
+def export_ssh_config_cli(
+    *,
+    session_target: str = "",
+    forward_ports_spec: str = "",
+    colab_bin: str = "colab",
+    global_opts: GlobalCliOptions | None = None,
+    json_output: bool = False,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> int:
+    """Generate and print a VS Code Remote-SSH config block for an active session."""
+    import colab_ssh_helper as ssh_helper
+
+    try:
+        forward_ports = (
+            ssh_helper.parse_forward_ports(forward_ports_spec)
+            if isinstance(forward_ports_spec, str) and forward_ports_spec.strip()
+            else []
+        )
+    except ValueError as exc:
+        _print_stderr_safe(f"端口转发参数无效：{exc}")
+        return 1
+
+    resolved_bin = resolve_colab_bin(colab_bin)
+    if resolved_bin is None:
+        _print_stderr_safe(f"未找到可执行文件 '{colab_bin}'。")
+        return 1
+
+    requested = session_target.strip() if isinstance(session_target, str) else ""
+    if requested:
+        if requested == "?":
+            _print_stderr_safe("孤儿会话 ([?]) 无法生成 SSH 配置，请使用具名会话。")
+            return 1
+        target_session = requested
+    else:
+        env = build_colab_env()
+        ok, sessions, err = fetch_active_sessions(
+            resolved_bin, env, global_opts, runner=runner
+        )
+        if not ok:
+            _print_stderr_safe(f"查询现有会话失败：{err}")
+            return 1
+        named_sessions = [s for s in sessions if s.name and s.name != "?"]
+        gpu_sessions = [s for s in named_sessions if s.hardware in SUPPORTED_GPUS]
+        if gpu_sessions:
+            target_session = gpu_sessions[0].name
+        elif named_sessions:
+            target_session = named_sessions[0].name
+        else:
+            if sessions:
+                _print_stderr_safe(
+                    "当前仅检测到孤儿会话 ([?])，无法自动导出 SSH 配置；请先创建具名会话或显式指定会话名。"
+                )
+            else:
+                _print_stderr_safe("当前没有活跃的 GPU 会话。")
+            return 1
+
+    try:
+        alias, block = ssh_helper.build_vscode_ssh_config_entry(
+            resolved_bin,
+            target_session,
+            forward_ports=forward_ports,
+            global_opts=global_opts,
+        )
+    except ValueError as exc:
+        _print_stderr_safe(f"生成 SSH 配置失败：{exc}")
+        return 1
+
+    if json_output:
+        payload = {
+            "ok": True,
+            "session_name": target_session,
+            "host_alias": alias,
+            "forward_ports": [list(pair) for pair in forward_ports],
+            "config": block,
+        }
+        _print_stdout_safe(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        _print_stdout_safe(block)
+    return 0
+
+
 def notify_success(
     result: GrabSuccess,
     *,
@@ -2702,64 +2796,81 @@ def notify_success(
             log_callback=log_callback,
         )
 
+    secondary_tasks: list[Callable[[], list[tuple[str, str]]]] = []
+
     if sound:
-        play_alert_sound(mode=sound_mode)
+
+        def _sound_task() -> list[tuple[str, str]]:
+            play_alert_sound(mode=sound_mode)
+            return []
+
+        secondary_tasks.append(_sound_task)
 
     if voice_notify:
         voice_text = format_voice_text(
             voice_text_template, result, clock=lambda: now_dt
         )
-        try:
-            send_voice_notification(voice_text)
-        except Exception as exc:
-            log(
-                f"语音播报失败（不影响已抢到的卡）：{exc}",
-                clock=clock,
-                level="WARN",
-                log_callback=log_callback,
-            )
+
+        def _voice_task() -> list[tuple[str, str]]:
+            try:
+                send_voice_notification(voice_text)
+            except Exception as exc:
+                return [("WARN", f"语音播报失败（不影响已抢到的卡）：{exc}")]
+            return []
+
+        secondary_tasks.append(_voice_task)
 
     if desktop_notify:
-        try:
-            send_desktop_notification(title, body)
-        except Exception as exc:
-            log(
-                f"桌面通知发送失败（不影响已抢到的卡）：{exc}",
-                clock=clock,
-                level="WARN",
-                log_callback=log_callback,
-            )
+
+        def _desktop_task() -> list[tuple[str, str]]:
+            try:
+                send_desktop_notification(title, body)
+            except Exception as exc:
+                return [("WARN", f"桌面通知发送失败（不影响已抢到的卡）：{exc}")]
+            return []
+
+        secondary_tasks.append(_desktop_task)
 
     if webhook_url:
-        try:
-            send_webhook(
-                webhook_url,
-                title,
-                body,
-                provider=webhook_provider,
-                telegram_chat_id=telegram_chat_id,
-                click_url=result.url,
-            )
-            log("Webhook 通知发送成功。", clock=clock, log_callback=log_callback)
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            safe_err = _sanitize_webhook_error(exc, webhook_url)
-            log(
-                f"Webhook 通知发送失败（不影响已抢到的卡）：{safe_err}",
-                clock=clock,
-                level="WARN",
-                log_callback=log_callback,
-            )
+
+        def _webhook_task() -> list[tuple[str, str]]:
+            try:
+                send_webhook(
+                    webhook_url,
+                    title,
+                    body,
+                    provider=webhook_provider,
+                    telegram_chat_id=telegram_chat_id,
+                    click_url=result.url,
+                )
+                return [("INFO", "Webhook 通知发送成功。")]
+            except (urllib.error.URLError, OSError, ValueError) as exc:
+                safe_err = _sanitize_webhook_error(exc, webhook_url)
+                return [("WARN", f"Webhook 通知发送失败（不影响已抢到的卡）：{safe_err}")]
+
+        secondary_tasks.append(_webhook_task)
 
     if notify_cmd:
-        try:
-            run_notify_command(notify_cmd, result, title, body)
-        except Exception as exc:
-            log(
-                f"自定义通知命令执行失败（不影响已抢到的卡）：{exc}",
-                clock=clock,
-                level="WARN",
-                log_callback=log_callback,
-            )
+
+        def _notify_cmd_task() -> list[tuple[str, str]]:
+            try:
+                run_notify_command(notify_cmd, result, title, body)
+            except Exception as exc:
+                return [("WARN", f"自定义通知命令执行失败（不影响已抢到的卡）：{exc}")]
+            return []
+
+        secondary_tasks.append(_notify_cmd_task)
+
+    if len(secondary_tasks) == 1:
+        for level, msg in secondary_tasks[0]():
+            log(msg, clock=clock, level=level, log_callback=log_callback)
+    elif len(secondary_tasks) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+            futures = [executor.submit(task) for task in secondary_tasks]
+            concurrent.futures.wait(futures)
+        for fut in futures:
+            for level, msg in fut.result():
+                log(msg, clock=clock, level=level, log_callback=log_callback)
 
     if on_success_callback is not None:
         on_success_callback(result)
@@ -2985,6 +3096,7 @@ def _run_auto_run_notebook_step(
     auto_run_notebook_path: str,
     notebook_url: str | None,
     auto_run_timeout: float,
+    auto_run_continue_on_error: bool = False,
     clock: Callable[[], datetime],
     runner: Callable[..., subprocess.CompletedProcess[str]],
     log_callback: Callable[[str, str], None] | None,
@@ -3012,18 +3124,31 @@ def _run_auto_run_notebook_step(
     try:
         import colab_notebook_runner as nb_runner
 
+        nb_kwargs: dict[str, Any] = {
+            "notebook_path": auto_run_notebook_path,
+            "notebook_url": notebook_url,
+            "timeout": auto_run_timeout,
+            "clock": clock,
+            "runner": runner,
+            "log_callback": effective_cb,
+            "stop_event": stop_event,
+        }
+        try:
+            sig = inspect.signature(nb_runner.run_notebook_on_session)
+            params = sig.parameters
+            if "continue_on_error" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                nb_kwargs["continue_on_error"] = bool(auto_run_continue_on_error)
+        except (TypeError, ValueError):
+            pass
+
         nb_res = nb_runner.run_notebook_on_session(
             resolved_bin,
             session_name,
             env,
             global_opts,
-            notebook_path=auto_run_notebook_path,
-            notebook_url=notebook_url,
-            timeout=auto_run_timeout,
-            clock=clock,
-            runner=runner,
-            log_callback=effective_cb,
-            stop_event=stop_event,
+            **nb_kwargs,
         )
     except Exception as exc:
         log(
@@ -3104,6 +3229,8 @@ def run_loop(
     auto_run_mode: str = "kernel",
     auto_run_notebook_path: str = "",
     auto_run_timeout: float = 300.0,
+    auto_run_continue_on_error: bool = False,
+    auto_regrab: bool = False,
     json_output: bool = False,
     webhook_url: str | None = None,
     webhook_provider: str = "auto",
@@ -3365,18 +3492,26 @@ def run_loop(
 
         if result is not None:
             drive_kernel_browser_fallback = False
+            drive_target_from_path = False
             if auto_run_notebook:
                 if (
-                    effective_auto_run_mode == "kernel"
-                    and not (auto_run_notebook_path and auto_run_notebook_path.strip())
+                    effective_auto_run_mode in ("kernel", "both")
                     and open_browser
                     and result.url
-                    and notebook_url
                 ):
                     import colab_notebook_runner as nb_runner
 
-                    if nb_runner._extract_drive_file_id(notebook_url):
+                    _drive_target_url, drive_target_id = nb_runner.resolve_effective_drive_target(
+                        auto_run_notebook_path, notebook_url
+                    )
+                    if drive_target_id:
                         drive_kernel_browser_fallback = True
+                        drive_target_from_path = bool(
+                            auto_run_notebook_path
+                            and nb_runner._strip_path_quotes(auto_run_notebook_path)
+                            .lower()
+                            .startswith(("http://", "https://"))
+                        )
 
                 if (
                     effective_auto_run_mode in ("browser_script", "both")
@@ -3387,10 +3522,21 @@ def run_loop(
                     result = replace(result, url=nb_runner.append_autorun_hash(result.url))
 
                 if drive_kernel_browser_fallback:
+                    src_desc = (
+                        "「本地/云端笔记路径」中填写了 Google Drive 链接"
+                        if drive_target_from_path
+                        else "未填本地/云端路径且目标为 Google Drive 链接"
+                    )
+                    mode_label = (
+                        "双重模式"
+                        if effective_auto_run_mode == "both"
+                        else "内核直接执行"
+                    )
                     log(
-                        "[AutoRun] 检测到「内核直接执行」模式未填本地/云端路径且目标为 Google Drive 链接："
+                        f"[AutoRun] 检测到「{mode_label}」模式下{src_desc}："
                         "私有 Drive 笔记本受 drive.file 策略限制无法由内核直链下载，已自动附加 #colab_auto_run=1 "
-                        "交由浏览器油猴脚本运行；如需无浏览器内核执行，请填写本地 .ipynb 或 /content/drive/... 路径，"
+                        "交由浏览器油猴脚本运行（请确认浏览器已安装并启用 colab_autorun.user.js v1.3.0）；"
+                        "如需无浏览器内核执行，请选择本地 .ipynb 文件或填写挂载 Drive (/content/drive/MyDrive/...) 路径，"
                         "或将运行方式切换为「浏览器油猴脚本」。",
                         clock=clock,
                         log_callback=log_callback,
@@ -3449,6 +3595,7 @@ def run_loop(
                     auto_run_notebook_path=auto_run_notebook_path,
                     notebook_url=notebook_url,
                     auto_run_timeout=auto_run_timeout,
+                    auto_run_continue_on_error=auto_run_continue_on_error,
                     clock=clock,
                     runner=runner,
                     log_callback=log_callback,
@@ -3868,6 +4015,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="自动运行笔记本超时秒数（默认: 300）",
     )
     parser.add_argument(
+        "--auto-run-continue-on-error",
+        action="store_true",
+        help="内核自动运行 .ipynb 时，单单元报错后继续执行后续单元",
+    )
+    parser.add_argument(
+        "--auto-regrab",
+        action="store_true",
+        help="（与配置/GUI 联动）当保活确认会话已释放时自动重新抢卡",
+    )
+    parser.add_argument(
         "--no-desktop-notify",
         action="store_true",
         help="关闭系统桌面弹窗通知",
@@ -3904,6 +4061,20 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="TARGET",
         help="直接打开已抢到的活跃会话链接（可填会话名、GPU/TPU型号如 A100/L4/V5E1、endpoint，或留空自动选）",
+    )
+    parser.add_argument(
+        "--export-ssh-config",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="SESSION",
+        help="打印可直接粘贴至 ~/.ssh/config 的 VS Code Remote-SSH 配置块后退出（留空自动选中首个活跃 GPU 会话）",
+    )
+    parser.add_argument(
+        "--ssh-forward-ports",
+        default="",
+        metavar="SPEC",
+        help="配合 --export-ssh-config 解析端口转发规则（例如 '6006, 8888, 7860:7860'）",
     )
     parser.add_argument(
         "--profile",
@@ -4083,6 +4254,14 @@ def _apply_profile_to_args(
         str(getattr(profile, "auto_run_notebook_path", "")).strip(),
     )
     set_if_unset("auto_run_timeout", float(getattr(profile, "auto_run_timeout", 300.0)))
+    set_if_unset(
+        "auto_run_continue_on_error",
+        bool(getattr(profile, "auto_run_continue_on_error", False)),
+    )
+    set_if_unset(
+        "auto_regrab",
+        bool(getattr(profile, "auto_regrab_on_disconnect", False)),
+    )
 
 
 def _print_stdout_safe(text: str) -> None:
@@ -4235,6 +4414,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     clean_authuser = args.authuser.strip() if isinstance(args.authuser, str) else ""
     if clean_authuser and not clean_authuser.isdigit():
         parser.error("--authuser 必须为非负整数（如 0、1）")
+    if isinstance(args.ssh_forward_ports, str) and args.ssh_forward_ports.strip():
+        import colab_ssh_helper as ssh_helper
+
+        try:
+            ssh_helper.parse_forward_ports(args.ssh_forward_ports)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     if args.test_notify:
         sample = GrabSuccess(
@@ -4265,6 +4451,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         config=args.config,
         public_api=args.public_api,
     )
+
+    if args.export_ssh_config is not None:
+        return export_ssh_config_cli(
+            session_target=args.export_ssh_config,
+            forward_ports_spec=args.ssh_forward_ports,
+            colab_bin=args.colab_bin,
+            global_opts=global_opts,
+            json_output=args.json,
+        )
 
     if args.open_session is not None:
         return open_existing_session(
@@ -4323,6 +4518,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             auto_run_mode=args.auto_run_mode,
             auto_run_notebook_path=args.auto_run_file,
             auto_run_timeout=args.auto_run_timeout,
+            auto_run_continue_on_error=args.auto_run_continue_on_error,
+            auto_regrab=args.auto_regrab,
             json_output=args.json,
             webhook_url=args.webhook,
             webhook_provider=args.webhook_provider,

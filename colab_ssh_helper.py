@@ -15,7 +15,8 @@ import shlex
 import shutil
 import subprocess
 import sys
-from typing import Callable
+import tempfile
+from typing import Any, Callable, Sequence
 
 import colab_gpu_grabber as grabber
 
@@ -387,7 +388,13 @@ def diagnose_ops_error(error_text: str, *, context: str = "") -> str:
             "如需 SSH 请确认系统已安装 OpenSSH 客户端。"
         )
 
-    # 10. Orphan [?] or missing/lost session
+    # 10. Missing remote/local file (must precede session-not-found)
+    if "file or directory not found" in lowered or (
+        "local file" in lowered and "not found" in lowered
+    ):
+        return "远端或本地文件路径不存在，请核对路径拼写或先刷新目录列表后重试。"
+
+    # 11. Orphan [?] or missing/lost session
     if (
         any(
             tok in lowered
@@ -544,6 +551,309 @@ def build_ssh_wrapper_cmd(
             cmd.append("--public-api")
     cmd.extend(subcommand_args)
     return cmd
+
+
+_PORT_DIGITS_RE = re.compile(r"^[0-9]+$")
+_SAFE_ALIAS_RE = re.compile(r"[^A-Za-z0-9_-]+")
+_SAFE_CUSTOM_ALIAS_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def parse_forward_ports(spec: str) -> list[tuple[int, int]]:
+    """Parse comma/space-separated port-forwarding specs like `'6006, 8888, 7860:7860'`."""
+    if not isinstance(spec, str):
+        raise ValueError("端口转发配置必须是字符串")
+    stripped = spec.strip()
+    if not stripped:
+        return []
+
+    seen: set[tuple[int, int]] = set()
+    result: list[tuple[int, int]] = []
+    for token in re.split(r"[\s,]+", stripped):
+        if not token:
+            continue
+        if ":" in token:
+            parts = token.split(":")
+            if len(parts) != 2 or not parts[0] or not parts[1]:
+                raise ValueError(
+                    f"无效端口转发规则 {token!r}，格式应为 PORT 或 LOCAL:REMOTE（例如 6006 或 7860:7860）"
+                )
+            local_s, remote_s = parts
+            if not _PORT_DIGITS_RE.fullmatch(local_s) or not _PORT_DIGITS_RE.fullmatch(remote_s):
+                raise ValueError(f"端口转发规则 {token!r} 必须包含正整数端口号")
+            local_port = int(local_s)
+            remote_port = int(remote_s)
+        else:
+            if not _PORT_DIGITS_RE.fullmatch(token):
+                raise ValueError(f"无效端口号 {token!r}，端口必须是 1-65535 的整数")
+            local_port = int(token)
+            remote_port = local_port
+
+        if not (1 <= local_port <= 65535) or not (1 <= remote_port <= 65535):
+            raise ValueError(
+                f"端口转发规则 {token!r} 超出有效端口范围 (1-65535)"
+            )
+        pair = (local_port, remote_port)
+        if pair not in seen:
+            seen.add(pair)
+            result.append(pair)
+    return result
+
+
+def _sanitize_host_alias(session_name: str, host_alias: str | None = None) -> str:
+    target = session_name.strip() if isinstance(session_name, str) else ""
+    if not target or target == "?":
+        raise ValueError("会话名无效（孤儿会话 [?] 无法生成 SSH 配置）")
+    safe_session = _SAFE_ALIAS_RE.sub("-", target).strip("-") or "session"
+    if host_alias is not None and isinstance(host_alias, str) and host_alias.strip():
+        cleaned = _SAFE_CUSTOM_ALIAS_RE.sub("-", host_alias.strip()).strip("-")
+        if cleaned:
+            return cleaned
+    return f"colab-{safe_session}"
+
+
+def _format_proxy_command(cmd: Sequence[str]) -> str:
+    if sys.platform == "win32":
+        return subprocess.list2cmdline(list(cmd))
+    return " ".join(shlex.quote(part) for part in cmd)
+
+
+def build_vscode_ssh_config_entry(
+    colab_bin: str,
+    session_name: str,
+    *,
+    host_alias: str | None = None,
+    forward_ports: Sequence[tuple[int, int]] = (),
+    global_opts: Any = None,
+    identity: str | None = None,
+) -> tuple[str, str]:
+    """Build `(host_alias, ssh_config_block)` for VS Code Remote-SSH over patched ProxyCommand."""
+    target = session_name.strip() if isinstance(session_name, str) else ""
+    alias = _sanitize_host_alias(target, host_alias=host_alias)
+
+    proxy_cmd = build_ssh_wrapper_cmd(
+        colab_bin,
+        ["ssh", "--proxy-mode", "-s", target],
+        global_opts,
+    )
+    proxy_str = _format_proxy_command(proxy_cmd)
+    known_hosts = "NUL" if sys.platform == "win32" else "/dev/null"
+
+    lines = [
+        f"Host {alias}",
+        "    HostName colab-runtime",
+        "    User root",
+        f"    ProxyCommand {proxy_str}",
+        "    StrictHostKeyChecking no",
+        f"    UserKnownHostsFile {known_hosts}",
+        "    ServerAliveInterval 30",
+        "    ServerAliveCountMax 3",
+    ]
+
+    if isinstance(identity, str) and identity.strip():
+        clean_id = identity.strip()
+        if any(ch.isspace() for ch in clean_id) and not (
+            clean_id.startswith('"') and clean_id.endswith('"')
+        ):
+            clean_id = f'"{clean_id}"'
+        lines.append(f"    IdentityFile {clean_id}")
+
+    seen_ports: set[tuple[int, int]] = set()
+    for pair in forward_ports:
+        if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+            raise ValueError(f"无效端口转发元组 {pair!r}，应为 (local_port, remote_port)")
+        lport_raw, rport_raw = pair
+        if (
+            isinstance(lport_raw, bool)
+            or isinstance(rport_raw, bool)
+            or not isinstance(lport_raw, int)
+            or not isinstance(rport_raw, int)
+        ):
+            raise ValueError(f"端口转发必须使用整数端口: {pair!r}")
+        if not (1 <= lport_raw <= 65535) or not (1 <= rport_raw <= 65535):
+            raise ValueError(f"端口 {pair!r} 超出有效范围 (1-65535)")
+        normalized = (lport_raw, rport_raw)
+        if normalized not in seen_ports:
+            seen_ports.add(normalized)
+            lines.append(f"    LocalForward {lport_raw} 127.0.0.1:{rport_raw}")
+
+    return alias, "\n".join(lines)
+
+
+def upsert_ssh_config_block(
+    host_alias: str,
+    block_text: str,
+    *,
+    ssh_config_path: Path | str | None = None,
+) -> tuple[bool, Path, str]:
+    """Atomically insert or replace a delimited `colab-auto` Host block in SSH config."""
+    target_path = (
+        _resolve_ssh_dir(None) / "config"
+        if ssh_config_path is None
+        else Path(ssh_config_path).expanduser()
+    )
+    raw_alias = host_alias.strip() if isinstance(host_alias, str) else ""
+    if not raw_alias or any(ch.isspace() or ord(ch) < 32 for ch in raw_alias):
+        return False, target_path, "Host 别名无效，无法写入 SSH 配置"
+    body = block_text.strip("\r\n") if isinstance(block_text, str) else ""
+    if not body.strip():
+        return False, target_path, "SSH 配置块内容不能为空"
+
+    start_marker = f"# >>> colab-auto:{raw_alias} >>>"
+    end_marker = f"# <<< colab-auto:{raw_alias} <<<"
+
+    body_lines = body.splitlines()
+    if (
+        len(body_lines) >= 2
+        and body_lines[0].strip() == start_marker
+        and body_lines[-1].strip() == end_marker
+    ):
+        wrapped_text = "\n".join(body_lines)
+    else:
+        wrapped_text = f"{start_marker}\n{body}\n{end_marker}"
+
+    replaced = False
+    if target_path.exists():
+        if target_path.is_dir():
+            return False, target_path, f"目标 SSH 配置路径是目录: {target_path}"
+        try:
+            existing = target_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            return False, target_path, f"读取 SSH 配置失败 ({target_path}): {exc}"
+
+        lines = existing.splitlines(keepends=True)
+        start_idx: int | None = None
+        end_idx: int | None = None
+        for idx, line in enumerate(lines):
+            stripped_line = line.rstrip("\r\n")
+            if start_idx is None:
+                if stripped_line == start_marker:
+                    start_idx = idx
+            elif stripped_line == end_marker:
+                end_idx = idx
+                break
+
+        if start_idx is not None and end_idx is None:
+            return (
+                False,
+                target_path,
+                f"检测到未闭合的配置标记 {start_marker}，为保护现有 SSH 配置已中止覆盖",
+            )
+
+        if start_idx is not None and end_idx is not None:
+            newline = "\r\n" if "\r\n" in lines[start_idx] else "\n"
+            replacement_lines = [
+                f"{ln}{newline}" for ln in wrapped_text.splitlines()
+            ]
+            updated_lines = lines[:start_idx] + replacement_lines + lines[end_idx + 1 :]
+            new_content = "".join(updated_lines)
+            replaced = True
+        else:
+            if not existing:
+                new_content = wrapped_text + "\n"
+            elif existing.endswith(("\n\n", "\r\n\r\n")):
+                new_content = existing + wrapped_text + "\n"
+            elif existing.endswith(("\n", "\r\n")):
+                new_content = existing + "\n" + wrapped_text + "\n"
+            else:
+                new_content = existing + "\n\n" + wrapped_text + "\n"
+    else:
+        try:
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return False, target_path, f"创建 SSH 配置目录失败 ({target_path.parent}): {exc}"
+        new_content = wrapped_text + "\n"
+
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=target_path.parent,
+            prefix=f".{target_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            handle.write(new_content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.name != "nt":
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+        os.replace(tmp_path, target_path)
+    except BaseException as exc:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        if isinstance(exc, OSError):
+            return False, target_path, f"写入 SSH 配置失败 ({target_path}): {exc}"
+        raise
+
+    verb = "已更新" if replaced else "已写入"
+    return True, target_path, f"{verb} VS Code SSH 配置 [{raw_alias}] -> {target_path}"
+
+
+def launch_vscode_remote_ssh(
+    host_alias: str,
+    *,
+    remote_dir: str = "/content",
+    which_fn: Callable[[str], str | None] = shutil.which,
+    popen_fn: Callable[..., Any] = subprocess.Popen,
+) -> tuple[bool, str]:
+    """Launch VS Code connected to `ssh-remote+{host_alias}` without blocking."""
+    clean_alias = host_alias.strip() if isinstance(host_alias, str) else ""
+    if not clean_alias or any(ch.isspace() or ord(ch) < 32 for ch in clean_alias):
+        return False, "VS Code Remote-SSH 主机别名无效"
+
+    target_dir = (
+        remote_dir.strip()
+        if isinstance(remote_dir, str) and remote_dir.strip()
+        else "/content"
+    )
+
+    code_bin = which_fn("code") or which_fn("code.cmd")
+    if (
+        code_bin
+        and sys.platform == "win32"
+        and which_fn is shutil.which
+        and Path(code_bin).suffix == ""
+        and Path(f"{code_bin}.cmd").is_file()
+    ):
+        code_bin = f"{code_bin}.cmd"
+
+    if not code_bin:
+        return (
+            False,
+            "未检测到 VS Code 命令行工具 (code / code.cmd)，"
+            "请确认已安装 VS Code 并将其 bin 目录加入 PATH。",
+        )
+
+    cmd = [code_bin, "--remote", f"ssh-remote+{clean_alias}", target_dir]
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if sys.platform == "win32":
+        flags = int(getattr(subprocess, "DETACHED_PROCESS", 0x00000008)) | int(
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        )
+        if flags:
+            popen_kwargs["creationflags"] = flags
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    try:
+        popen_fn(cmd, **popen_kwargs)
+    except OSError as exc:
+        return False, f"启动 VS Code Remote-SSH 失败: {exc}"
+
+    return True, f"已启动 VS Code Remote-SSH ({clean_alias} -> {target_dir})"
 
 
 def _apply_ssh_monkeypatches() -> None:
