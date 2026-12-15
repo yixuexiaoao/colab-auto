@@ -60,6 +60,11 @@ AUTO_RUN_MODE_LABELS: dict[str, str] = {
     "both": "双重模式（内核执行 + 网页标记）",
 }
 
+AUTO_RUN_CELL_SCOPE_LABELS: dict[str, str] = {
+    "all": "默认全部单元（跳过标记单元）",
+    "selected": "仅运行指定单元",
+}
+
 ANTI_FLAG_PROFILES: dict[str, dict[str, object]] = {
     "稳健防风控(推荐)": {
         "anti_flag_guard": True,
@@ -263,6 +268,8 @@ class GrabberConfig:
     auto_run_mode: str = "kernel"
     auto_run_notebook_path: str = ""
     auto_run_timeout: float = 300.0
+    auto_run_cell_scope: str = "all"
+    auto_run_cells: str = ""
 
     # 防风控与节流退避
     anti_flag_guard: bool = True
@@ -286,6 +293,15 @@ def _dedup_preserve(items: Sequence[str]) -> list[str]:
             seen.add(item)
             result.append(item)
     return result
+
+
+def _strip_path_quotes(raw: object) -> str:
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
+        cleaned = cleaned[1:-1].strip()
+    return cleaned
 
 
 def _is_valid_http_url(url: str) -> bool:
@@ -349,6 +365,19 @@ def normalize_config(cfg: GrabberConfig) -> GrabberConfig:
     drive_mount_path = (
         cfg.drive_mount_path.strip() if isinstance(cfg.drive_mount_path, str) else ""
     ) or DEFAULT_DRIVE_MOUNT_PATH
+    raw_cell_scope = (
+        cfg.auto_run_cell_scope.strip().lower()
+        if isinstance(cfg.auto_run_cell_scope, str)
+        else "all"
+    )
+    auto_run_cell_scope = (
+        raw_cell_scope if raw_cell_scope in AUTO_RUN_CELL_SCOPE_LABELS else "all"
+    )
+    auto_run_cells = (
+        cfg.auto_run_cells.strip()
+        if isinstance(cfg.auto_run_cells, str)
+        else ""
+    )
 
     return replace(
         cfg,
@@ -392,11 +421,9 @@ def normalize_config(cfg: GrabberConfig) -> GrabberConfig:
             if isinstance(cfg.auto_run_mode, str) and cfg.auto_run_mode.strip()
             else "kernel"
         ),
-        auto_run_notebook_path=(
-            cfg.auto_run_notebook_path.strip()
-            if isinstance(cfg.auto_run_notebook_path, str)
-            else ""
-        ),
+        auto_run_notebook_path=_strip_path_quotes(cfg.auto_run_notebook_path),
+        auto_run_cell_scope=auto_run_cell_scope,
+        auto_run_cells=auto_run_cells,
         anti_flag_guard=bool(cfg.anti_flag_guard),
         adaptive_backoff=bool(cfg.adaptive_backoff),
         auto_regrab_on_disconnect=bool(cfg.auto_regrab_on_disconnect),
@@ -683,6 +710,59 @@ def validate_windows_spec(spec: str) -> list[tuple[int, int]]:
     return sorted(windows)
 
 
+def parse_auto_run_cells_spec(spec: str) -> list[int]:
+    """Parse and validate 1-based notebook code cell indices/ranges like '1, 3-4'."""
+    if not isinstance(spec, str):
+        raise ValueError("自动运行单元编号必须是字符串")
+
+    normalized = spec.replace("，", ",").strip()
+    if not normalized:
+        return []
+
+    selected: set[int] = set()
+    for raw in normalized.split(","):
+        part = raw.strip()
+        if not part:
+            continue
+        if "-" in part:
+            bounds = part.split("-")
+            if len(bounds) != 2:
+                raise ValueError(
+                    f"无效单元范围 {part!r}，格式应为 N 或 START-END（例如 1 或 1-3）"
+                )
+            start_clean = bounds[0].strip()
+            end_clean = bounds[1].strip()
+            if not start_clean or not end_clean:
+                raise ValueError(
+                    f"单元范围 {part!r} 缺少起止编号，格式应为 N 或 START-END（例如 1 或 1-3）"
+                )
+            if not _ASCII_DIGITS_RE.fullmatch(start_clean) or not _ASCII_DIGITS_RE.fullmatch(end_clean):
+                raise ValueError(f"单元范围 {part!r} 的编号必须是正整数（例如 1-3）")
+            start = int(start_clean)
+            end = int(end_clean)
+            if start < 1 or end < 1:
+                raise ValueError(f"单元范围 {part!r} 的编号必须大于等于 1")
+            if start > end:
+                raise ValueError(
+                    f"单元范围 {part!r} 无效：起始编号 {start} 不能大于结束编号 {end}"
+                )
+            selected.update(range(start, end + 1))
+        else:
+            if not _ASCII_DIGITS_RE.fullmatch(part):
+                raise ValueError(
+                    f"无效单元编号 {part!r}，请输入正整数或范围（例如 1、1,2 或 1-3）"
+                )
+            cell_idx = int(part)
+            if cell_idx < 1:
+                raise ValueError(f"单元编号 {part!r} 必须为大于等于 1 的正整数")
+            selected.add(cell_idx)
+
+    if not selected:
+        raise ValueError("自动运行单元编号格式无效，不能仅包含分隔符")
+
+    return sorted(selected)
+
+
 def validate_config(cfg: GrabberConfig) -> list[str]:
     """Validate `cfg` and return a list of human-readable error strings (empty means valid)."""
     errors: list[str] = []
@@ -820,6 +900,25 @@ def validate_config(cfg: GrabberConfig) -> list[str]:
     if not _is_finite_number(cfg.auto_run_timeout) or float(cfg.auto_run_timeout) < 0:
         errors.append("自动运行超时 (auto_run_timeout) 必须 >= 0")
 
+    if cfg.auto_run_cell_scope not in AUTO_RUN_CELL_SCOPE_LABELS:
+        errors.append(f"无效自动运行单元范围 (auto_run_cell_scope): {cfg.auto_run_cell_scope!r}")
+
+    cells_spec = cfg.auto_run_cells.strip() if isinstance(cfg.auto_run_cells, str) else ""
+    if cells_spec:
+        try:
+            parse_auto_run_cells_spec(cfg.auto_run_cells)
+        except ValueError as exc:
+            errors.append(f"自动运行单元编号 (auto_run_cells) 无效: {exc}")
+
+    if (
+        cfg.auto_run_notebook
+        and cfg.auto_run_cell_scope == "selected"
+        and not cells_spec
+    ):
+        errors.append(
+            "选择「仅运行指定单元」时，必须填写或选择要自动运行的单元编号（如 1 或 1,2）"
+        )
+
     if not _is_finite_number(cfg.inter_gpu_delay_sec) or float(cfg.inter_gpu_delay_sec) < 0:
         errors.append("型号间随机延迟 (inter_gpu_delay_sec) 必须 >= 0")
 
@@ -955,6 +1054,8 @@ def to_cli_args(cfg: GrabberConfig) -> list[str]:
         args.extend(["--auto-run-file", cleaned.auto_run_notebook_path])
     if cleaned.auto_run_timeout != 300.0:
         args.extend(["--auto-run-timeout", f"{cleaned.auto_run_timeout:g}"])
+    if cleaned.auto_run_cell_scope == "selected" and cleaned.auto_run_cells:
+        args.extend(["--auto-run-cells", cleaned.auto_run_cells])
     if cleaned.auto_regrab_on_disconnect:
         args.append("--auto-regrab")
     if cleaned.auto_run_continue_on_error:

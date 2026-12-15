@@ -7,6 +7,7 @@ from collections import deque
 import ctypes
 from dataclasses import replace
 from datetime import datetime
+import inspect
 import os
 from pathlib import Path
 import queue
@@ -244,6 +245,173 @@ def _parse_float_or_invalid(raw: str, invalid_value: float) -> float:
 def _format_active_profile_label(profile_name: str) -> str:
     clean = profile_name.strip() if isinstance(profile_name, str) else ""
     return f"配置: {clean}" if clean else "配置: 默认"
+
+
+def _parse_raw_param_input(raw_text: object) -> Any:
+    """Parse a Colab `{type: "raw"}` / numeric input string into a typed Python value."""
+    raw_s = str(raw_text).strip()
+    if raw_s == "None":
+        return None
+    if raw_s == "True":
+        return True
+    if raw_s == "False":
+        return False
+    try:
+        return int(raw_s)
+    except ValueError:
+        pass
+    try:
+        val = float(raw_s)
+        if val == val and val not in (float("inf"), float("-inf")):
+            return val
+    except ValueError:
+        pass
+    return raw_s
+
+
+def _safe_float(val: object, default: float = 0.0) -> float:
+    """Safely coerce a numeric metric value to finite float."""
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        num = float(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    if num != num or num in (float("inf"), float("-inf")):
+        return default
+    return num
+
+
+def _safe_int(val: object, default: int = 0) -> int:
+    """Safely coerce a numeric metric value to int."""
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(float(val))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_interval_seconds(raw: object, default: float = 5.0) -> float:
+    """Parse an interval input like `'5s'` or `5` into clamped seconds `[1.0, 300.0]`."""
+    text = str(raw or "").strip().lower()
+    if text.endswith("s"):
+        text = text[:-1].strip()
+    val = _safe_float(text, default)
+    if val <= 0:
+        return default
+    return max(1.0, min(300.0, val))
+
+
+def _format_interval_label(sec: float) -> str:
+    """Format interval seconds cleanly for the monitor combobox."""
+    if abs(sec - round(sec)) < 1e-6:
+        return f"{int(round(sec))}s"
+    return f"{sec:g}s"
+
+
+def _vram_bar_color(pct: float) -> str:
+    """Return status fill color for GPU VRAM utilization percentage."""
+    if pct < 75.0:
+        return "#10b981"
+    if pct <= 90.0:
+        return "#f59e0b"
+    return "#ef4444"
+
+
+def _format_perf_config_summary(metrics: Mapping[str, Any], session_name: str) -> str:
+    """Build the hero card configuration or runtime summary line from performance metrics."""
+    prof = metrics.get("profile") if isinstance(metrics.get("profile"), Mapping) else {}
+    gpu = metrics.get("gpu") if isinstance(metrics.get("gpu"), Mapping) else {}
+    has_profile = any(
+        prof.get(k) not in (None, "")
+        for k in (
+            "preset_id",
+            "override_mode",
+            "a100_profile",
+            "drafting",
+            "kv",
+            "prefill_chunk",
+            "ple_io",
+            "reasoning_effort",
+            "temperature",
+        )
+    )
+    if has_profile:
+        preset = str(prof.get("preset_id") or "").strip()
+        ov_mode = str(prof.get("override_mode") or "").strip()
+        if preset and ov_mode:
+            head = f"{preset} ({ov_mode})"
+        else:
+            head = preset or ov_mode or "自定义配置"
+        parts: list[str] = [head]
+        a100 = str(prof.get("a100_profile") or "").strip()
+        if a100:
+            parts.append(f"A100={a100}")
+        drafting = str(prof.get("drafting") or "").strip()
+        if drafting:
+            parts.append(f"drafting={drafting}")
+        kv_val = str(prof.get("kv") or "").strip()
+        if kv_val:
+            kv_hbm = prof.get("kv_full_hbm")
+            kv_suffix = "(HBM)" if kv_hbm else ""
+            parts.append(f"kv={kv_val}{kv_suffix}")
+        pf_chunk = prof.get("prefill_chunk")
+        if pf_chunk not in (None, ""):
+            parts.append(f"PF={pf_chunk}")
+        ple_io = str(prof.get("ple_io") or "").strip()
+        if ple_io:
+            parts.append(f"PLE={ple_io}")
+        effort = str(prof.get("reasoning_effort") or "").strip()
+        if effort:
+            parts.append(f"effort={effort}")
+        temp = prof.get("temperature")
+        if temp not in (None, ""):
+            parts.append(f"T={temp}")
+        return " · ".join(parts)
+
+    k_state = str(metrics.get("kernel_state") or "UNKNOWN").strip()
+    gpu_name = str(gpu.get("name") or "N/A").strip()
+    return f"会话: {session_name} · 内核: {k_state} · GPU: {gpu_name}"
+
+
+def _widget_within(widget: Any, ancestor: tk.Misc) -> bool:
+    cur = widget
+    while cur is not None:
+        if cur is ancestor:
+            return True
+        cur = getattr(cur, "master", None)
+    return False
+
+
+def _bind_dialog_canvas_mousewheel(
+    win: tk.Toplevel,
+    canvas: tk.Canvas,
+    *,
+    scope_widget: tk.Widget | None = None,
+) -> None:
+    """Bind dialog-scoped wheel scrolling without clobbering main-window `bind_all` handlers."""
+
+    def _on_wheel(event: Any) -> None:
+        widget = getattr(event, "widget", None)
+        if isinstance(widget, (tk.Listbox, tk.Text)):
+            return
+        if scope_widget is not None and not _widget_within(widget, scope_widget):
+            return
+        try:
+            bbox = canvas.bbox("all")
+            if not bbox or bbox[3] - bbox[1] <= canvas.winfo_height():
+                return
+            raw_delta = getattr(event, "delta", 0)
+            delta = int(-1 * (raw_delta / 120)) if raw_delta else 0
+            if delta == 0 and raw_delta:
+                delta = -1 if raw_delta > 0 else 1
+            if delta:
+                canvas.yview_scroll(delta, "units")
+        except tk.TclError:
+            pass
+
+    win.bind("<MouseWheel>", _on_wheel, add="+")
 
 
 class _BoundedEventQueue:
@@ -646,6 +814,10 @@ class ColabAutoApp:
         self.auto_run_mode_label_var = tk.StringVar(
             master=self.root, value=cfg_mod.AUTO_RUN_MODE_LABELS["kernel"]
         )
+        self.auto_run_cell_scope_var = tk.StringVar(
+            master=self.root, value=cfg_mod.AUTO_RUN_CELL_SCOPE_LABELS["all"]
+        )
+        self.auto_run_cells_var = tk.StringVar(master=self.root, value="")
         self.auto_run_notebook_path_var = tk.StringVar(master=self.root, value="")
         self.auto_run_timeout_var = tk.StringVar(master=self.root, value="300")
         self.auto_run_continue_on_error_var = tk.BooleanVar(
@@ -984,28 +1156,40 @@ class ColabAutoApp:
             style="Surface.TLabel",
         ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 4))
 
+        nb_url_row = ttk.Frame(nb_card, style="Surface.TFrame")
+        nb_url_row.grid(row=1, column=0, columnspan=3, sticky="ew")
+        nb_url_row.columnconfigure(0, weight=1)
+
         self.notebook_combo = ttk.Combobox(
-            nb_card,
+            nb_url_row,
             textvariable=self.notebook_url_var,
             values=self._saved_notebooks,
         )
-        self.notebook_combo.grid(row=1, column=0, sticky="ew", padx=(0, 6))
+        self.notebook_combo.grid(row=0, column=0, sticky="ew", padx=(0, 4))
 
         ttk.Button(
-            nb_card,
+            nb_url_row,
             text="加入常用",
             style="Small.TButton",
             command=self.add_current_notebook,
-            width=9,
-        ).grid(row=1, column=1, padx=(0, 4))
+            width=8,
+        ).grid(row=0, column=1, padx=(0, 3))
 
         ttk.Button(
-            nb_card,
+            nb_url_row,
+            text="删此条",
+            style="Small.TButton",
+            command=self.remove_current_notebook_history,
+            width=6,
+        ).grid(row=0, column=2, padx=(0, 3))
+
+        ttk.Button(
+            nb_url_row,
             text="清空",
             style="Small.TButton",
             command=self.clear_notebook_url,
-            width=6,
-        ).grid(row=1, column=2)
+            width=5,
+        ).grid(row=0, column=3)
 
         ttk.Checkbutton(
             nb_card,
@@ -1038,7 +1222,7 @@ class ColabAutoApp:
 
         ttk.Checkbutton(
             nb_card,
-            text="抢卡/打开后自动运行笔记",
+            text="抢卡成功后自动运行笔记",
             variable=self.auto_run_notebook_var,
             style="Surface.TCheckbutton",
         ).grid(row=5, column=0, columnspan=3, sticky="w", pady=(0, 4))
@@ -1057,37 +1241,77 @@ class ColabAutoApp:
         )
         self.auto_run_mode_combo.grid(row=0, column=1, sticky="ew")
 
+        cell_scope_row = ttk.Frame(nb_card, style="Surface.TFrame")
+        cell_scope_row.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(0, 4))
+        cell_scope_row.columnconfigure(1, weight=1)
+        ttk.Label(cell_scope_row, text="自动运行单元:", style="Surface.TLabel").grid(
+            row=0, column=0, sticky="w", padx=(0, 6)
+        )
+        self.auto_run_cell_scope_combo = ttk.Combobox(
+            cell_scope_row,
+            textvariable=self.auto_run_cell_scope_var,
+            values=list(cfg_mod.AUTO_RUN_CELL_SCOPE_LABELS.values()),
+            state="readonly",
+            width=15,
+        )
+        self.auto_run_cell_scope_combo.grid(row=0, column=1, sticky="ew", padx=(0, 4))
+        self.auto_run_cell_scope_combo.bind(
+            "<<ComboboxSelected>>",
+            lambda _e: self._sync_auto_run_cell_scope_ui(),
+        )
+        self.auto_run_cells_entry = ttk.Entry(
+            cell_scope_row,
+            textvariable=self.auto_run_cells_var,
+            width=9,
+            state="disabled",
+        )
+        self.auto_run_cells_entry.grid(row=0, column=2, padx=(0, 4))
+        ttk.Button(
+            cell_scope_row,
+            text="选择...",
+            style="Small.TButton",
+            command=self._choose_auto_run_cells_dialog,
+            width=6,
+        ).grid(row=0, column=3)
+
         ttk.Label(
             nb_card,
             text="本地/云端笔记路径 (.ipynb/.py):",
             style="Surface.TLabel",
-        ).grid(row=7, column=0, columnspan=3, sticky="w", pady=(2, 2))
+        ).grid(row=8, column=0, columnspan=3, sticky="w", pady=(2, 2))
 
         path_row = ttk.Frame(nb_card, style="Surface.TFrame")
-        path_row.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(0, 4))
+        path_row.grid(row=9, column=0, columnspan=3, sticky="ew", pady=(0, 4))
         path_row.columnconfigure(0, weight=1)
         ttk.Entry(
             path_row,
             textvariable=self.auto_run_notebook_path_var,
-            width=18,
-        ).grid(row=0, column=0, sticky="ew", padx=(0, 6))
+            width=16,
+        ).grid(row=0, column=0, sticky="ew", padx=(0, 4))
         ttk.Button(
             path_row,
             text="浏览...",
             style="Small.TButton",
             command=self._browse_auto_run_notebook,
-            width=7,
-        ).grid(row=0, column=1, padx=(0, 4))
+            width=6,
+        ).grid(row=0, column=1, padx=(0, 3))
         ttk.Button(
             path_row,
             text="参数...",
             style="Small.TButton",
             command=self._open_notebook_params_dialog,
-            width=7,
-        ).grid(row=0, column=2)
+            width=6,
+        ).grid(row=0, column=2, padx=(0, 3))
+        ttk.Button(
+            path_row,
+            text="清空",
+            style="Small.TButton",
+            command=self.clear_auto_run_notebook_path,
+            width=5,
+        ).grid(row=0, column=3)
 
         timeout_row = ttk.Frame(nb_card, style="Surface.TFrame")
-        timeout_row.grid(row=9, column=0, columnspan=3, sticky="ew", pady=(0, 4))
+        timeout_row.grid(row=10, column=0, columnspan=3, sticky="ew", pady=(0, 4))
         ttk.Label(
             timeout_row,
             text="无输出超时(秒):",
@@ -1112,17 +1336,17 @@ class ColabAutoApp:
             text="单单元报错时继续运行后续单元",
             variable=self.auto_run_continue_on_error_var,
             style="Surface.TCheckbutton",
-        ).grid(row=10, column=0, columnspan=3, sticky="w", pady=(0, 2))
+        ).grid(row=11, column=0, columnspan=3, sticky="w", pady=(0, 2))
 
         ttk.Checkbutton(
             nb_card,
             text="抢卡成功/内核执行时弹出独立调试展示窗口（推荐）",
             variable=self.auto_run_debug_window_var,
             style="Surface.TCheckbutton",
-        ).grid(row=11, column=0, columnspan=3, sticky="w", pady=(0, 4))
+        ).grid(row=12, column=0, columnspan=3, sticky="w", pady=(0, 4))
 
         us_row = ttk.Frame(nb_card, style="Surface.TFrame")
-        us_row.grid(row=12, column=0, columnspan=3, sticky="ew", pady=(2, 4))
+        us_row.grid(row=13, column=0, columnspan=3, sticky="ew", pady=(2, 4))
         ttk.Button(
             us_row,
             text="复制油猴脚本",
@@ -1140,14 +1364,14 @@ class ColabAutoApp:
             nb_card,
             text=(
                 "操作提示：\n"
-                "• 直接运行笔记（内核执行）：免开浏览器，实时在独立调试窗展示笔记参数与输出，支持单步勾选单元格调试；\n"
-                "• 打开笔记手动运行（网页端）：在浏览器打开 Colab 页面手动操作表单或查看 HTML 监控看板；\n"
+                "• 抢卡成功后自动运行：按此处设置的「运行方式」与「自动运行单元」范围自动触发执行；\n"
+                "• 手动选中已有会话：点击「查看笔记运行情况」或「🌐 网页打开」仅查看/接入运行环境，不会重复触发全本自动运行；\n"
                 "• 私有 Google Drive 链接请选「浏览器油猴脚本」或填写本地 .ipynb 路径。"
             ),
             style="Muted.TLabel",
             wraplength=390,
             justify="left",
-        ).grid(row=13, column=0, columnspan=3, sticky="w", pady=(2, 0))
+        ).grid(row=14, column=0, columnspan=3, sticky="w", pady=(2, 0))
 
         # 3. Anti-flag throttling & schedule polling
         sched_card = ttk.LabelFrame(
@@ -2321,13 +2545,13 @@ class ColabAutoApp:
         ).pack(side="left", padx=(0, 3))
         ttk.Button(
             tb_conn,
-            text="▶ 运行笔记",
+            text="查看笔记运行情况",
             style="Compact.TButton",
-            command=self.run_selected_notebook_action,
+            command=self.view_selected_notebook_status_action,
         ).pack(side="left", padx=(0, 3))
         ttk.Button(
             tb_conn,
-            text="复制直连链接",
+            text="复制链接",
             style="Compact.TButton",
             command=self.copy_selected_session_url,
         ).pack(side="left", padx=(0, 3))
@@ -2543,6 +2767,8 @@ class ColabAutoApp:
             self.colab_authuser_var,
             self.auto_run_notebook_var,
             self.auto_run_mode_label_var,
+            self.auto_run_cell_scope_var,
+            self.auto_run_cells_var,
             self.auto_run_notebook_path_var,
             self.auto_run_timeout_var,
             self.auto_run_continue_on_error_var,
@@ -2599,6 +2825,10 @@ class ColabAutoApp:
                 self.log_filter_var.trace_add("write", self._on_log_filter_var_changed),
             )
         )
+        scope_tid = self.auto_run_cell_scope_var.trace_add(
+            "write", self._on_auto_run_cell_scope_changed
+        )
+        self._var_traces.append((self.auto_run_cell_scope_var, scope_tid))
 
     def _refresh_rhythm_estimate(self) -> None:
         enabled = bool(self.anti_flag_guard_var.get())
@@ -2651,6 +2881,24 @@ class ColabAutoApp:
                 self.root.after_cancel(aid)
             except tk.TclError:
                 pass
+
+    def _sync_auto_run_cell_scope_ui(self) -> None:
+        scope_key = self._label_to_key(
+            self.auto_run_cell_scope_var.get(),
+            cfg_mod.AUTO_RUN_CELL_SCOPE_LABELS,
+            "all",
+        )
+        try:
+            self.auto_run_cells_entry.configure(
+                state="normal" if scope_key == "selected" else "disabled"
+            )
+        except tk.TclError:
+            pass
+
+    def _on_auto_run_cell_scope_changed(self, *_args: object) -> None:
+        if self._closing:
+            return
+        self._sync_auto_run_cell_scope_ui()
 
     def _schedule_cli_preview_refresh(self) -> None:
         if self._closing:
@@ -2876,6 +3124,11 @@ class ColabAutoApp:
             cfg_mod.AUTO_RUN_MODE_LABELS,
             "kernel",
         )
+        auto_run_cell_scope = self._label_to_key(
+            self.auto_run_cell_scope_var.get(),
+            cfg_mod.AUTO_RUN_CELL_SCOPE_LABELS,
+            "all",
+        )
         auth_mode = AUTH_LABEL_TO_VALUE.get(self.auth_mode_label_var.get(), "")
 
         raw_cfg = cfg_mod.GrabberConfig(
@@ -2975,6 +3228,8 @@ class ColabAutoApp:
             auto_run_timeout=_parse_float_or_invalid(
                 self.auto_run_timeout_var.get(), -1.0
             ),
+            auto_run_cell_scope=auto_run_cell_scope,
+            auto_run_cells=self.auto_run_cells_var.get(),
             auto_run_continue_on_error=bool(
                 self.auto_run_continue_on_error_var.get()
             ),
@@ -3054,8 +3309,12 @@ class ColabAutoApp:
             self.notify_title_template_var.set(cleaned.notify_title_template)
 
             self._saved_notebooks = list(cleaned.saved_notebooks)
-            self.notebook_combo.configure(values=self._saved_notebooks)
+            self.notebook_combo.configure(values=list(self._saved_notebooks))
             self.notebook_url_var.set(cleaned.notebook_url)
+            try:
+                self.notebook_combo.set(cleaned.notebook_url)
+            except tk.TclError:
+                pass
             self.bind_notebook_session_var.set(cleaned.bind_notebook_session)
             self.colab_authuser_var.set(cleaned.colab_authuser)
 
@@ -3065,6 +3324,14 @@ class ColabAutoApp:
                     cleaned.auto_run_mode, cfg_mod.AUTO_RUN_MODE_LABELS["kernel"]
                 )
             )
+            self.auto_run_cell_scope_var.set(
+                cfg_mod.AUTO_RUN_CELL_SCOPE_LABELS.get(
+                    cleaned.auto_run_cell_scope,
+                    cfg_mod.AUTO_RUN_CELL_SCOPE_LABELS["all"],
+                )
+            )
+            self.auto_run_cells_var.set(cleaned.auto_run_cells)
+            self._sync_auto_run_cell_scope_ui()
             self.auto_run_notebook_path_var.set(cleaned.auto_run_notebook_path)
             self.auto_run_timeout_var.set(f"{cleaned.auto_run_timeout:g}")
             self.auto_run_continue_on_error_var.set(
@@ -3488,26 +3755,159 @@ class ColabAutoApp:
             )
         return ok
 
-    def add_current_notebook(self) -> None:
+    def _persist_config_fields(self, **updates: Any) -> bool:
+        """Atomically persist targeted config fields to `self.config_path` and sync `self.config`."""
+        base_cfg = (
+            cfg_mod.load_config(self.config_path)
+            if self.config_path.is_file()
+            else self.config
+        )
+        persisted = cfg_mod.normalize_config(replace(base_cfg, **updates))
+        try:
+            cfg_mod.save_config(persisted, self.config_path)
+        except OSError as exc:
+            self.append_log(
+                "ERROR",
+                f"[{_format_bjt_clock(self._clock())} BJT] 自动保存配置失败：{exc}",
+            )
+            return False
+        self.config = cfg_mod.normalize_config(replace(self.config, **updates))
+        return True
+
+    def add_current_notebook(self) -> bool:
         url = self.notebook_url_var.get().strip()
         if not url:
-            return
-        if not url.startswith(("http://", "https://")):
             self.append_log(
                 "WARN",
-                f"[{_format_bjt_clock(self._clock())} BJT] Notebook URL 应以 http:// 或 https:// 开头。",
+                f"[{_format_bjt_clock(self._clock())} BJT] 请先输入目标笔记本 URL 再加入常用。",
             )
-            return
-        if url not in self._saved_notebooks:
+            return False
+        if not cfg_mod._is_valid_http_url(url):
+            self.append_log(
+                "WARN",
+                f"[{_format_bjt_clock(self._clock())} BJT] Notebook URL 必须以 http:// 或 https:// 开头并包含有效域名（且不含空白字符）。",
+            )
+            return False
+        existed = url in self._saved_notebooks
+        if not existed:
             self._saved_notebooks.append(url)
-            self.notebook_combo.configure(values=self._saved_notebooks)
-        self.append_log(
-            "INFO",
-            f"[{_format_bjt_clock(self._clock())} BJT] 已加入常用笔记本列表：{url}",
+            self.notebook_combo.configure(values=list(self._saved_notebooks))
+        self.notebook_url_var.set(url)
+        try:
+            self.notebook_combo.set(url)
+        except tk.TclError:
+            pass
+        saved_ok = self._persist_config_fields(
+            notebook_url=url,
+            saved_notebooks=list(self._saved_notebooks),
         )
+        self._refresh_cli_preview()
+        suffix = "，并已保存配置" if saved_ok else ""
+        if existed:
+            self.append_log(
+                "INFO",
+                f"[{_format_bjt_clock(self._clock())} BJT] 该链接已在常用笔记本列表中{suffix}：{url}",
+            )
+        else:
+            self.append_log(
+                "INFO",
+                f"[{_format_bjt_clock(self._clock())} BJT] 已加入常用笔记本列表{suffix}：{url}",
+            )
+        return saved_ok
 
-    def clear_notebook_url(self) -> None:
+    def remove_current_notebook_history(self) -> bool:
+        """Remove only the current notebook URL from saved history, clear input, and persist."""
+        url = self.notebook_url_var.get().strip()
+        if not url:
+            self.append_log(
+                "INFO",
+                f"[{_format_bjt_clock(self._clock())} BJT] 当前目标笔记本 URL 为空；如需删除全部历史记录请点击「清空」。",
+            )
+            return False
+        removed = False
+        if url in self._saved_notebooks:
+            self._saved_notebooks = [
+                item for item in self._saved_notebooks if item != url
+            ]
+            removed = True
+        self.notebook_combo.configure(values=list(self._saved_notebooks))
         self.notebook_url_var.set("")
+        try:
+            self.notebook_combo.set("")
+            self.notebook_combo.selection_clear()
+        except tk.TclError:
+            pass
+        saved_ok = self._persist_config_fields(
+            notebook_url="",
+            saved_notebooks=list(self._saved_notebooks),
+        )
+        self._refresh_cli_preview()
+        suffix = "，并已保存配置" if saved_ok else ""
+        if removed:
+            self.append_log(
+                "INFO",
+                f"[{_format_bjt_clock(self._clock())} BJT] 已从常用历史中删除当前笔记本链接（剩余 {len(self._saved_notebooks)} 条）{suffix}。",
+            )
+        else:
+            self.append_log(
+                "INFO",
+                f"[{_format_bjt_clock(self._clock())} BJT] 已清空当前笔记本 URL（该链接不在常用历史中）{suffix}。",
+            )
+        return saved_ok
+
+    def clear_notebook_url(self) -> bool:
+        """Clear current notebook URL, remove all saved notebook history, and persist immediately."""
+        had_url = bool(self.notebook_url_var.get().strip())
+        history_count = len(self._saved_notebooks)
+        self._saved_notebooks.clear()
+        self.notebook_combo.configure(values=[])
+        self.notebook_url_var.set("")
+        try:
+            self.notebook_combo.set("")
+            self.notebook_combo.selection_clear()
+        except tk.TclError:
+            pass
+        saved_ok = self._persist_config_fields(
+            notebook_url="",
+            saved_notebooks=[],
+        )
+        self._refresh_cli_preview()
+        if not had_url and history_count == 0:
+            self.append_log(
+                "INFO",
+                f"[{_format_bjt_clock(self._clock())} BJT] 目标笔记本 URL 与历史记录已为空。",
+            )
+        else:
+            detail = (
+                f"目标笔记本 URL 及 {history_count} 条历史记录"
+                if history_count > 0
+                else "目标笔记本 URL"
+            )
+            suffix = "，并已保存配置" if saved_ok else ""
+            self.append_log(
+                "INFO",
+                f"[{_format_bjt_clock(self._clock())} BJT] 已清空{detail}{suffix}。",
+            )
+        return saved_ok
+
+    def clear_auto_run_notebook_path(self) -> bool:
+        """Clear local/cloud auto-run notebook path and persist immediately."""
+        had_path = bool(self.auto_run_notebook_path_var.get().strip())
+        self.auto_run_notebook_path_var.set("")
+        saved_ok = self._persist_config_fields(auto_run_notebook_path="")
+        self._refresh_cli_preview()
+        if had_path:
+            suffix = "，并已保存配置" if saved_ok else ""
+            self.append_log(
+                "INFO",
+                f"[{_format_bjt_clock(self._clock())} BJT] 已清空本地/云端笔记路径{suffix}。",
+            )
+        else:
+            self.append_log(
+                "INFO",
+                f"[{_format_bjt_clock(self._clock())} BJT] 本地/云端笔记路径已为空。",
+            )
+        return saved_ok
 
     def _browse_cli_config_file(self) -> None:
         path = filedialog.askopenfilename(
@@ -3541,43 +3941,240 @@ class ColabAutoApp:
         if path:
             self.auto_run_notebook_path_var.set(path)
 
-    def _open_notebook_params_dialog(self) -> None:
+    def _choose_auto_run_cells_dialog(self) -> tk.Toplevel | None:
+        """Open a non-blocking dialog to pick which `.ipynb` code cells auto-run after grab success."""
+        raw_path = nb_runner._strip_path_quotes(self.auto_run_notebook_path_var.get())
+        if not raw_path or not raw_path.lower().endswith(".ipynb"):
+            self.append_log(
+                "WARN",
+                f"[{_format_bjt_clock(self._clock())} BJT] [AutoRun] 请先选择本地 .ipynb 笔记本文件，或直接在输入框手填单元编号（如 1,2）。",
+            )
+            return None
+        nb_path = Path(raw_path)
+        if not nb_path.is_file():
+            self.append_log(
+                "WARN",
+                f"[{_format_bjt_clock(self._clock())} BJT] [AutoRun] 找不到本地笔记本文件：{nb_path}（也可直接手填单元编号如 1,2）。",
+            )
+            return None
+
+        plans = nb_runner.inspect_ipynb_plan(nb_path)
+        if not plans:
+            self.append_log(
+                "WARN",
+                f"[{_format_bjt_clock(self._clock())} BJT] [AutoRun] 笔记本 {nb_path.name} 中未检测到代码单元，可直接手填单元编号（如 1,2）。",
+            )
+            return None
+
+        if self._closing or not self.show_popups:
+            self.append_log(
+                "INFO",
+                f"[{_format_bjt_clock(self._clock())} BJT] [AutoRun] 已解析 {nb_path.name} 共 {len(plans)} 个代码单元（无弹窗模式不弹出勾选窗）。",
+            )
+            return None
+
+        cur_scope = self._label_to_key(
+            self.auto_run_cell_scope_var.get(),
+            cfg_mod.AUTO_RUN_CELL_SCOPE_LABELS,
+            "all",
+        )
+        existing_set: set[int] = set()
+        raw_spec = self.auto_run_cells_var.get().strip()
+        if cur_scope == "selected" and raw_spec:
+            try:
+                existing_set = set(cfg_mod.parse_auto_run_cells_spec(raw_spec))
+            except ValueError:
+                existing_set = set()
+
+        palette = THEMES[self.current_theme]
+        dlg = tk.Toplevel(self.root)
+        self._register_dialog(dlg)
+        dlg.title(f"选择抢卡后自动运行单元 - {nb_path.name}")
+        dlg.transient(self.root)
+        dlg.configure(bg=palette["surface"])
+        dlg.geometry("640x440")
+        dlg.minsize(500, 320)
+
+        hdr = ttk.Frame(dlg, style="Surface.TFrame", padding=(12, 10, 12, 6))
+        hdr.pack(fill="x")
+        ttk.Label(
+            hdr,
+            text=f"笔记本 {nb_path.name}（共 {len(plans)} 个代码单元）：请勾选抢卡成功后自动运行的单元",
+            style="Surface.TLabel",
+            font=(UI_FONT_FAMILY, 9, "bold"),
+            wraplength=600,
+            justify="left",
+        ).pack(anchor="w")
+
+        body = ttk.Frame(dlg, style="Surface.TFrame", padding=(12, 4, 12, 4))
+        body.pack(fill="both", expand=True)
+        canvas = tk.Canvas(body, highlightthickness=0, bd=0, bg=palette["surface"])
+        vsb = ttk.Scrollbar(body, orient="vertical", command=canvas.yview)
+        inner = ttk.Frame(canvas, style="Surface.TFrame")
+        inner.bind(
+            "<Configure>",
+            lambda _e: canvas.configure(scrollregion=canvas.bbox("all")),
+        )
+        cwin = canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(cwin, width=e.width))
+        canvas.configure(yscrollcommand=vsb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        _bind_dialog_canvas_mousewheel(dlg, canvas)
+
+        cell_checks: list[tuple[Any, tk.BooleanVar]] = []
+        themed_rows: list[tuple[tk.Frame, tk.Label, tk.Label]] = []
+        for c_plan in plans:
+            is_monitor = bool(getattr(c_plan, "is_monitor_cell", False))
+            if existing_set:
+                init_val = (c_plan.cell_index in existing_set) and not is_monitor
+            else:
+                init_val = (not c_plan.skipped) and not is_monitor
+
+            c_var = tk.BooleanVar(master=dlg, value=init_val)
+            cell_checks.append((c_plan, c_var))
+
+            row_f = tk.Frame(
+                inner,
+                bg=palette["surface_alt"],
+                highlightbackground=palette["border"],
+                highlightthickness=1,
+                padx=8,
+                pady=6,
+            )
+            row_f.pack(fill="x", padx=2, pady=(0, 6))
+            row_f.columnconfigure(1, weight=1)
+
+            ttk.Checkbutton(
+                row_f,
+                variable=c_var,
+                style="Surface.TCheckbutton",
+            ).grid(row=0, column=0, rowspan=2, sticky="nw", padx=(0, 6))
+
+            title_lbl = tk.Label(
+                row_f,
+                text=f"单元 {c_plan.cell_index}: {c_plan.title}",
+                bg=palette["surface_alt"],
+                fg=palette["fg"],
+                font=(UI_FONT_FAMILY, 9, "bold"),
+                anchor="w",
+                justify="left",
+                wraplength=520,
+            )
+            title_lbl.grid(row=0, column=1, sticky="ew")
+            title_lbl.bind("<Button-1>", lambda _e, v=c_var: v.set(not v.get()))
+
+            if is_monitor:
+                role_txt = "📊 监控看板，建议在控制台右侧原生面板开启（默认不勾选）"
+            elif c_plan.skipped:
+                role_txt = "可选单元（默认跳过，可自由勾选纳入自动运行）"
+            else:
+                role_txt = "核心单元（默认自动运行）"
+
+            role_lbl = tk.Label(
+                row_f,
+                text=role_txt,
+                bg=palette["surface_alt"],
+                fg=palette["fg_muted"],
+                font=(UI_FONT_FAMILY, 8),
+                anchor="w",
+            )
+            role_lbl.grid(row=1, column=1, sticky="ew", pady=(2, 0))
+            themed_rows.append((row_f, title_lbl, role_lbl))
+
+        status_var = tk.StringVar(master=dlg, value="")
+        footer = ttk.Frame(dlg, style="Surface.TFrame", padding=(12, 8, 12, 12))
+        footer.pack(fill="x")
+        ttk.Label(footer, textvariable=status_var, style="Muted.TLabel").pack(side="left")
+
+        def _confirm_cells() -> None:
+            picked = [str(c.cell_index) for c, v in cell_checks if v.get()]
+            if not picked:
+                status_var.set("⚠️ 请至少勾选 1 个自动运行单元")
+                return
+            self.auto_run_cells_var.set(",".join(picked))
+            self.auto_run_cell_scope_var.set(cfg_mod.AUTO_RUN_CELL_SCOPE_LABELS["selected"])
+            self._sync_auto_run_cell_scope_ui()
+            self._schedule_cli_preview_refresh()
+            dlg.destroy()
+
+        ttk.Button(
+            footer,
+            text="确定",
+            style="Accent.TButton",
+            command=_confirm_cells,
+        ).pack(side="right", padx=(6, 0))
+        ttk.Button(
+            footer,
+            text="取消",
+            style="Small.TButton",
+            command=dlg.destroy,
+        ).pack(side="right")
+
+        dlg_theme_key = id(dlg)
+
+        def _update_dlg_theme(pal: dict[str, Any]) -> None:
+            if not dlg.winfo_exists():
+                return
+            dlg.configure(bg=pal["surface"])
+            canvas.configure(bg=pal["surface"])
+            for rf, tl, rl in themed_rows:
+                rf.configure(bg=pal["surface_alt"], highlightbackground=pal["border"])
+                tl.configure(bg=pal["surface_alt"], fg=pal["fg"])
+                rl.configure(bg=pal["surface_alt"], fg=pal["fg_muted"])
+
+        self._dialog_theme_updaters[dlg_theme_key] = _update_dlg_theme
+
+        def _on_dlg_destroy(event: tk.Event[Any]) -> None:
+            if event.widget is dlg:
+                self._dialog_theme_updaters.pop(dlg_theme_key, None)
+
+        dlg.bind("<Destroy>", _on_dlg_destroy, add="+")
+        return dlg
+
+    def _open_notebook_params_dialog(self) -> tk.Toplevel | None:
         """Inspect and edit `# @param` form fields of the selected local `.ipynb` notebook."""
         raw_path = nb_runner._strip_path_quotes(self.auto_run_notebook_path_var.get())
         if not raw_path or not raw_path.lower().endswith(".ipynb"):
-            messagebox.showinfo(
-                "笔记本参数",
-                "请先在「本地/云端笔记路径」中选择一个本地 .ipynb 笔记本文件。",
-                parent=self.root,
+            self.append_log(
+                "WARN",
+                f"[{_format_bjt_clock(self._clock())} BJT] [AutoRun] 请先在「本地/云端笔记路径」中选择一个本地 .ipynb 笔记本文件。",
             )
-            return
+            return None
         nb_path = Path(raw_path)
         if not nb_path.is_file():
             self.append_log(
                 "ERROR",
                 f"[{_format_bjt_clock(self._clock())} BJT] [AutoRun] 找不到本地笔记本文件：{nb_path}",
             )
-            return
+            return None
 
         plans = nb_runner.inspect_ipynb_plan(nb_path)
         runnable_params = [pf for c in plans if not c.skipped for pf in c.params]
         all_params = [pf for c in plans for pf in c.params]
         if not all_params:
-            messagebox.showinfo(
-                "笔记本参数",
-                f"该笔记本（{nb_path.name}）中未检测到 # @param 表单参数。",
-                parent=self.root,
+            self.append_log(
+                "WARN",
+                f"[{_format_bjt_clock(self._clock())} BJT] [AutoRun] 笔记本 {nb_path.name} 中未检测到 # @param 表单参数（或文件不是有效的 .ipynb JSON）。",
             )
-            return
+            return None
+        if self._closing or not self.show_popups:
+            self.append_log(
+                "INFO",
+                f"[{_format_bjt_clock(self._clock())} BJT] [AutoRun] 已解析 {nb_path.name}：{len(all_params)} 项表单参数（无弹窗模式不弹出参数窗口）。",
+            )
+            return None
 
+        palette = THEMES[self.current_theme]
         dlg = tk.Toplevel(self.root)
         self._register_dialog(dlg)
         dlg.title(f"笔记参数配置 - {nb_path.name}")
         dlg.transient(self.root)
+        dlg.configure(bg=palette["surface"])
         dlg.geometry("760x560")
         dlg.minsize(640, 420)
 
-        header = ttk.Frame(dlg, padding=(12, 10, 12, 6))
+        header = ttk.Frame(dlg, style="Surface.TFrame", padding=(12, 10, 12, 6))
         header.pack(fill="x")
         run_cnt = sum(1 for c in plans if not c.skipped)
         skip_cnt = sum(1 for c in plans if c.skipped)
@@ -3585,16 +4182,19 @@ class ColabAutoApp:
             header,
             text=(
                 f"文件: {nb_path.name}  |  内核自动运行: {run_cnt} 个单元"
-                + (f"，自动跳过 {skip_cnt} 个可选/监控单元" if skip_cnt else "")
-                + f"  |  可配置参数: {len(runnable_params)} 项"
+                + (f"，默认跳过 {skip_cnt} 个可选/监控单元" if skip_cnt else "")
+                + f"  |  可配置参数: {len(all_params)} 项（核心 {len(runnable_params)} 项）"
             ),
+            style="Surface.TLabel",
         ).pack(anchor="w")
 
-        container = ttk.Frame(dlg, padding=(12, 4, 12, 4))
+        container = ttk.Frame(dlg, style="Surface.TFrame", padding=(12, 4, 12, 4))
         container.pack(fill="both", expand=True)
-        canvas = tk.Canvas(container, highlightthickness=0)
+        canvas = tk.Canvas(
+            container, highlightthickness=0, bd=0, bg=palette["surface"]
+        )
         vsb = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
-        inner = ttk.Frame(canvas)
+        inner = ttk.Frame(canvas, style="Surface.TFrame")
         inner.bind(
             "<Configure>",
             lambda _e: canvas.configure(scrollregion=canvas.bbox("all")),
@@ -3607,56 +4207,52 @@ class ColabAutoApp:
         canvas.configure(yscrollcommand=vsb.set)
         canvas.pack(side="left", fill="both", expand=True)
         vsb.pack(side="right", fill="y")
-
-        def _on_mousewheel(event: Any) -> None:
-            delta = int(-1 * (event.delta / 120)) if getattr(event, "delta", 0) else 0
-            if delta:
-                try:
-                    canvas.yview_scroll(delta, "units")
-                except tk.TclError:
-                    pass
-
-        canvas.bind("<Enter>", lambda _e: canvas.bind_all("<MouseWheel>", _on_mousewheel))
-        canvas.bind("<Leave>", lambda _e: canvas.unbind_all("<MouseWheel>"))
-
-        def _on_params_dlg_destroy(event: Any) -> None:
-            if getattr(event, "widget", None) is dlg:
-                try:
-                    canvas.unbind_all("<MouseWheel>")
-                except tk.TclError:
-                    pass
-
-        dlg.bind("<Destroy>", _on_params_dlg_destroy, add="+")
+        _bind_dialog_canvas_mousewheel(dlg, canvas)
 
         var_bindings: list[tuple[nb_runner.NotebookParamField, tk.Variable]] = []
         row_idx = 0
+        inner.columnconfigure(1, weight=1)
         for cell_plan in plans:
-            if cell_plan.skipped:
+            if not cell_plan.params:
+                tag_txt = (
+                    f"⏭ 默认跳过（无参数） · 单元 {cell_plan.cell_index}: {cell_plan.title}"
+                    if cell_plan.skipped
+                    else f"▶ 自动执行（无参数） · 单元 {cell_plan.cell_index}: {cell_plan.title}"
+                )
                 ttk.Label(
                     inner,
-                    text=f"⏭ 已标记自动跳过 · 单元 {cell_plan.cell_index}: {cell_plan.title}",
-                    foreground="#64748b",
+                    text=tag_txt,
+                    style="Muted.TLabel",
                 ).grid(row=row_idx, column=0, columnspan=2, sticky="w", pady=(8, 2))
                 row_idx += 1
                 continue
+            header_prefix = (
+                f"⏭ 默认跳过（调试窗可勾选） · 单元 {cell_plan.cell_index}: {cell_plan.title}"
+                if cell_plan.skipped
+                else f"▶ 自动执行 · 单元 {cell_plan.cell_index}: {cell_plan.title}"
+            )
             ttk.Label(
                 inner,
-                text=f"▶ 自动执行 · 单元 {cell_plan.cell_index}: {cell_plan.title}",
-                font=("Microsoft YaHei UI", 9, "bold"),
+                text=header_prefix,
+                style="Muted.TLabel" if cell_plan.skipped else "Surface.TLabel",
+                font=(UI_FONT_FAMILY, 9, "bold"),
             ).grid(row=row_idx, column=0, columnspan=2, sticky="w", pady=(8, 4))
             row_idx += 1
-            inner.columnconfigure(1, weight=1)
             for pf in cell_plan.params:
-                lbl_text = pf.name
-                ttk.Label(inner, text=lbl_text, width=24, anchor="w").grid(
-                    row=row_idx, column=0, sticky="w", padx=(6, 8), pady=3
-                )
+                ttk.Label(
+                    inner, text=pf.name, width=24, anchor="w", style="Surface.TLabel"
+                ).grid(row=row_idx, column=0, sticky="w", padx=(6, 8), pady=3)
                 if pf.kind == "boolean":
-                    v: tk.Variable = tk.BooleanVar(value=bool(pf.value))
-                    cb = ttk.Checkbutton(inner, text=pf.comment or "启用", variable=v)
+                    v: tk.Variable = tk.BooleanVar(master=dlg, value=bool(pf.value))
+                    cb = ttk.Checkbutton(
+                        inner,
+                        text=pf.comment or "启用",
+                        variable=v,
+                        style="Surface.TCheckbutton",
+                    )
                     cb.grid(row=row_idx, column=1, sticky="w", pady=3)
                 elif pf.kind in ("dropdown", "combo") and pf.options:
-                    v = tk.StringVar(value=str(pf.value))
+                    v = tk.StringVar(master=dlg, value=str(pf.value))
                     combo = ttk.Combobox(
                         inner,
                         textvariable=v,
@@ -3665,31 +4261,30 @@ class ColabAutoApp:
                     )
                     combo.grid(row=row_idx, column=1, sticky="ew", pady=3)
                 else:
-                    v = tk.StringVar(value=str(pf.value))
-                    entry = ttk.Entry(inner, textvariable=v, show="*" if pf.is_secret else "")
+                    v = tk.StringVar(master=dlg, value=str(pf.value))
+                    entry = ttk.Entry(
+                        inner, textvariable=v, show="*" if pf.is_secret else ""
+                    )
                     entry.grid(row=row_idx, column=1, sticky="ew", pady=3)
                 var_bindings.append((pf, v))
                 row_idx += 1
                 if pf.comment and pf.kind != "boolean":
-                    ttk.Label(inner, text=pf.comment, foreground="#64748b", wraplength=520).grid(
-                        row=row_idx, column=1, sticky="w", pady=(0, 3)
-                    )
+                    ttk.Label(
+                        inner,
+                        text=pf.comment,
+                        style="Muted.TLabel",
+                        wraplength=520,
+                        justify="left",
+                    ).grid(row=row_idx, column=1, sticky="w", pady=(0, 3))
                     row_idx += 1
 
-        def _collect_and_save(run_after: bool) -> None:
+        def _collect_and_save(open_console_after: bool) -> None:
             updates: dict[tuple[int, str], Any] = {}
             for pf, var in var_bindings:
                 if pf.kind == "boolean":
                     updates[(pf.cell_index, pf.name)] = bool(var.get())
                 elif pf.is_raw:
-                    raw_s = str(var.get()).strip()
-                    try:
-                        updates[(pf.cell_index, pf.name)] = int(raw_s)
-                    except ValueError:
-                        try:
-                            updates[(pf.cell_index, pf.name)] = float(raw_s)
-                        except ValueError:
-                            updates[(pf.cell_index, pf.name)] = raw_s
+                    updates[(pf.cell_index, pf.name)] = _parse_raw_param_input(var.get())
                 else:
                     updates[(pf.cell_index, pf.name)] = str(var.get())
             try:
@@ -3705,15 +4300,28 @@ class ColabAutoApp:
                 f"[{_format_bjt_clock(self._clock())} BJT] [AutoRun] 已保存 {cnt} 项参数配置至 {nb_path.name}。",
             )
             dlg.destroy()
-            if run_after:
-                self.run_selected_notebook_action()
+            if open_console_after:
+                self.view_selected_notebook_status_action()
 
-        footer = ttk.Frame(dlg, padding=(12, 8, 12, 12))
+        footer = ttk.Frame(dlg, style="Surface.TFrame", padding=(12, 8, 12, 12))
         footer.pack(fill="x")
-        ttk.Button(footer, text="保存并立即运行", command=lambda: _collect_and_save(True)).pack(side="right", padx=(6, 0))
-        ttk.Button(footer, text="保存至笔记本", command=lambda: _collect_and_save(False)).pack(side="right", padx=(6, 0))
-        ttk.Button(footer, text="取消", command=dlg.destroy).pack(side="right")
+        ttk.Button(
+            footer,
+            text="保存并打开控制台",
+            style="Accent.TButton",
+            command=lambda: _collect_and_save(True),
+        ).pack(side="right", padx=(6, 0))
+        ttk.Button(
+            footer,
+            text="保存至笔记本",
+            style="Small.TButton",
+            command=lambda: _collect_and_save(False),
+        ).pack(side="right", padx=(6, 0))
+        ttk.Button(
+            footer, text="取消", style="Small.TButton", command=dlg.destroy
+        ).pack(side="right")
         dlg.grab_set()
+        return dlg
 
     def copy_autorun_userscript_action(self) -> bool:
         """Copy the Tampermonkey/Violentmonkey auto-run userscript to clipboard."""
@@ -4470,6 +5078,12 @@ class ColabAutoApp:
         self.dry_run_btn.configure(state="disabled")
 
         if cfg.auto_run_notebook and cfg.auto_run_mode in ("kernel", "both"):
+            if not cfg.auto_run_notebook_path.strip() and not cfg.notebook_url.strip():
+                self.append_log(
+                    "WARN",
+                    f"[{_format_bjt_clock(self._clock())} BJT] [AutoRun] 提示：已勾选「抢卡成功后自动运行笔记」，"
+                    "但「本地/云端笔记路径」与「目标笔记本 URL」均为空；抢卡后将无法自动执行，建议提前填写本地 .ipynb 路径或 GitHub/Gist 链接。",
+                )
             _drive_target_url, drive_target_id = nb_runner.resolve_effective_drive_target(
                 cfg.auto_run_notebook_path, cfg.notebook_url
             )
@@ -4552,6 +5166,9 @@ class ColabAutoApp:
                     auto_run_notebook_path=cfg.auto_run_notebook_path,
                     auto_run_timeout=cfg.auto_run_timeout,
                     auto_run_continue_on_error=cfg.auto_run_continue_on_error,
+                    auto_run_cells=(
+                        cfg.auto_run_cells if cfg.auto_run_cell_scope == "selected" else ""
+                    ),
                     webhook_url=cfg.webhook_url if cfg.enable_webhook else None,
                     webhook_provider=cfg.webhook_provider,
                     telegram_chat_id=cfg.telegram_chat_id or None,
@@ -5203,7 +5820,9 @@ class ColabAutoApp:
 
         if notebook_url and session.endpoint:
             return grabber.build_connect_url(
-                session.endpoint, notebook_url=notebook_url
+                session.endpoint,
+                notebook_url=notebook_url,
+                authuser=colab_authuser,
             )
         if resolved_bin is not None:
             return grabber.resolve_connect_url(
@@ -5218,7 +5837,9 @@ class ColabAutoApp:
                 runner=self._runner,
             )
         if session.endpoint:
-            return grabber.build_connect_url(session.endpoint)
+            return grabber.build_connect_url(
+                session.endpoint, authuser=colab_authuser
+            )
         return None
 
     def _maybe_append_autorun_hash(
@@ -5249,7 +5870,7 @@ class ColabAutoApp:
         return url
 
     def open_selected_session(self) -> bool:
-        """Open the selected active session in the default browser."""
+        """Open the selected active session in the default browser (read-only attach, no autorun hash)."""
         session = self._get_selected_session()
         if session is None:
             self.append_log(
@@ -5260,10 +5881,6 @@ class ColabAutoApp:
 
         nb_url = self.notebook_url_var.get().strip() or None
         authuser = self.colab_authuser_var.get().strip()
-        auto_run_enabled = bool(self.auto_run_notebook_var.get())
-        auto_run_mode = self._label_to_key(
-            self.auto_run_mode_label_var.get(), cfg_mod.AUTO_RUN_MODE_LABELS, "kernel"
-        )
         resolved_bin, env, opts = self._build_runtime_global_opts()
         try:
             matched_binding = self._find_matching_binding(
@@ -5303,9 +5920,6 @@ class ColabAutoApp:
                     f"[{_format_bjt_clock(self._clock())} BJT] 无法生成会话 {session.name} 的连接链接。",
                 )
                 return False
-            url = self._maybe_append_autorun_hash(
-                url, enabled=auto_run_enabled, mode=auto_run_mode
-            )
             if matched_binding is None:
                 self.append_log(
                     "WARN",
@@ -5340,10 +5954,6 @@ class ColabAutoApp:
                             ),
                         )
                     )
-                if url:
-                    url = self._maybe_append_autorun_hash(
-                        url, enabled=auto_run_enabled, mode=auto_run_mode
-                    )
                 self._enqueue_event(("open_url_ready", (session.name, url, "")))
             except Exception as exc:
                 self._enqueue_event(
@@ -5354,7 +5964,7 @@ class ColabAutoApp:
         return True
 
     def copy_selected_session_url(self) -> bool:
-        """Copy the attachable Colab URL of the selected session to clipboard."""
+        """Copy the attachable Colab URL of the selected session to clipboard (without autorun hash)."""
         session = self._get_selected_session()
         if session is None:
             self.append_log(
@@ -5365,10 +5975,6 @@ class ColabAutoApp:
 
         nb_url = self.notebook_url_var.get().strip() or None
         authuser = self.colab_authuser_var.get().strip()
-        auto_run_enabled = bool(self.auto_run_notebook_var.get())
-        auto_run_mode = self._label_to_key(
-            self.auto_run_mode_label_var.get(), cfg_mod.AUTO_RUN_MODE_LABELS, "kernel"
-        )
         resolved_bin, env, opts = self._build_runtime_global_opts()
         try:
             matched_binding = self._find_matching_binding(
@@ -5410,9 +6016,6 @@ class ColabAutoApp:
                     f"[{_format_bjt_clock(self._clock())} BJT] 无法生成会话 {session.name} 的连接链接。",
                 )
                 return False
-            url = self._maybe_append_autorun_hash(
-                url, enabled=auto_run_enabled, mode=auto_run_mode
-            )
             copied = self.copy_text_to_clipboard(url)
             if copied:
                 self.append_log(
@@ -5436,10 +6039,6 @@ class ColabAutoApp:
                     nb_url,
                     colab_authuser=authuser,
                 )
-                if url:
-                    url = self._maybe_append_autorun_hash(
-                        url, enabled=auto_run_enabled, mode=auto_run_mode
-                    )
                 self._enqueue_event(("copy_url_ready", (session.name, url, "")))
             except Exception as exc:
                 self._enqueue_event(
@@ -5475,7 +6074,14 @@ class ColabAutoApp:
         except tk.TclError:
             pass
 
-    def _append_debug_window_line(self, session_name: str, tag: str, line: str) -> None:
+    def _append_debug_window_line(
+        self,
+        session_name: str,
+        tag: str,
+        line: str,
+        *,
+        replay: bool = False,
+    ) -> None:
         entry = self._debug_windows.get(session_name)
         if not entry:
             return
@@ -5490,26 +6096,34 @@ class ColabAutoApp:
             t_tag = tag.upper() if isinstance(tag, str) else "INFO"
             if t_tag not in ("INFO", "SUCCESS", "WARN", "ERROR"):
                 t_tag = "INFO"
-            # 自动探测外部公网 trycloudflare 地址并填入顶部快捷栏
+            # 自动探测外部公网 trycloudflare 地址并填入顶部快捷栏（历史回放时仅高亮标签，不覆写实时快捷栏）
             m_url = nb_runner._PUBLIC_URL_RE.search(line)
             if m_url:
-                base_u = m_url.group(0).rstrip("/")
-                openai_u = base_u if base_u.endswith("/v1") else f"{base_u}/v1"
-                url_var = entry.get("public_url_var")
-                if url_var is not None:
-                    url_var.set(openai_u)
+                if not replay:
+                    base_u = m_url.group(0).rstrip("/")
+                    openai_u = base_u if base_u.endswith("/v1") else f"{base_u}/v1"
+                    url_var = entry.get("public_url_var")
+                    if url_var is not None:
+                        url_var.set(openai_u)
                 t_tag = "URL"
-            # 自动同步抢卡后后台自动运行的完成/失败状态胶囊与运行状态
-            if "笔记自动运行完成" in line or "本地 .ipynb 执行成功" in line:
-                entry["running"] = False
-                entry["post_grab_auto"] = False
-                self._set_debug_window_status(session_name, "✅ 执行完成", "#059669")
-            elif "笔记自动运行未成功" in line or "本地 .ipynb 执行失败" in line or "自动执行笔记本超时" in line:
-                entry["running"] = False
-                entry["post_grab_auto"] = False
-                self._set_debug_window_status(session_name, "❌ 执行未成功", "#dc2626")
-            elif "正在隔离临时副本并执行" in line or "[colab] Executing cell" in line:
-                self._set_debug_window_status(session_name, "⚡ 内核执行中...", "#d97706")
+            if not replay:
+                # 自动同步抢卡后后台自动运行的完成/失败状态胶囊与运行状态
+                if "笔记自动运行完成" in line or "本地 .ipynb 执行成功" in line:
+                    entry["running"] = False
+                    entry["post_grab_auto"] = False
+                    self._set_debug_window_status(session_name, "✅ 执行完成", "#059669")
+                    sync_fn = entry.get("sync_idle_controls")
+                    if callable(sync_fn):
+                        sync_fn()
+                elif "笔记自动运行未成功" in line or "本地 .ipynb 执行失败" in line or "自动执行笔记本超时" in line:
+                    entry["running"] = False
+                    entry["post_grab_auto"] = False
+                    self._set_debug_window_status(session_name, "❌ 执行未成功", "#dc2626")
+                    sync_fn = entry.get("sync_idle_controls")
+                    if callable(sync_fn):
+                        sync_fn()
+                elif "正在隔离临时副本并执行" in line or "[colab] Executing cell" in line:
+                    self._set_debug_window_status(session_name, "⚡ 内核执行中...", "#d97706")
 
             lines_to_add = line.splitlines() or [""]
             txt.configure(state="normal")
@@ -5569,28 +6183,47 @@ class ColabAutoApp:
         nb_path = Path(raw_nb_path) if raw_nb_path else None
         nb_name = nb_path.name if (nb_path is not None and nb_path.name) else (raw_nb_path or "未指定笔记本")
 
+        palette = THEMES[self.current_theme]
         win = tk.Toplevel(self.root)
         self._register_dialog(win)
         win.title(f"📋 笔记状态与调试控制台 - {sess_key} ({nb_name})")
-        win.geometry("1120x700")
-        win.minsize(880, 540)
+        win.configure(bg=palette["surface"])
+        win.geometry("1180x740")
+        win.minsize(920, 560)
 
         saved_st = self._session_nb_states.get(sess_key) or {}
         run_stop_evt = threading.Event()
+        monitor_stop_evt = threading.Event()
+        win_close_evt = threading.Event()
         init_pub_url = str(saved_st.get("public_url") or "").strip() or "（等待内核输出或点击「刷新远端状态」自动捕获外部公网 API...）"
         public_url_var = tk.StringVar(master=win, value=init_pub_url)
         auto_scroll_var = tk.BooleanVar(master=win, value=True)
+        auto_interrupt_busy_var = tk.BooleanVar(master=win, value=False)
+        title_info_var = tk.StringVar(master=win, value=f"会话: {sess_key}  |  笔记: {nb_name}")
+
+        perf_history: deque[dict[str, float]] = deque(maxlen=40)
+        perf_state: dict[str, Any] = {
+            "active": False,
+            "fetching": False,
+            "after_id": None,
+            "interval_sec": 5.0,
+            "stop_evt": monitor_stop_evt,
+            "history": perf_history,
+            "last_metrics": None,
+            "pending_start_after_run": False,
+        }
 
         # ---- 顶部控制栏 ----
-        top_bar = ttk.Frame(win, padding=(12, 10, 12, 6))
+        top_bar = ttk.Frame(win, style="Surface.TFrame", padding=(12, 10, 12, 6))
         top_bar.pack(fill="x")
 
-        title_row = ttk.Frame(top_bar)
+        title_row = ttk.Frame(top_bar, style="Surface.TFrame")
         title_row.pack(fill="x", pady=(0, 6))
         ttk.Label(
             title_row,
-            text=f"会话: {sess_key}  |  笔记: {nb_name}",
-            font=("Microsoft YaHei UI", 10, "bold"),
+            textvariable=title_info_var,
+            style="Surface.TLabel",
+            font=(UI_FONT_FAMILY, 10, "bold"),
         ).pack(side="left")
 
         if auto_running:
@@ -5613,10 +6246,10 @@ class ColabAutoApp:
         )
         status_lbl.pack(side="right")
 
-        action_row = ttk.Frame(top_bar)
+        action_row = ttk.Frame(top_bar, style="Surface.TFrame")
         action_row.pack(fill="x", pady=(0, 6))
 
-        btn_run_direct = ttk.Button(action_row, text="▶ 直接运行笔记", style="Accent.TButton")
+        btn_run_direct = ttk.Button(action_row, text="▶ 运行勾选单元", style="Accent.TButton")
         btn_run_direct.pack(side="left", padx=(0, 6))
         btn_open_web = ttk.Button(action_row, text="🌐 打开笔记手动运行", style="Small.TButton")
         btn_open_web.pack(side="left", padx=(0, 6))
@@ -5627,28 +6260,34 @@ class ColabAutoApp:
             command=lambda: self._trigger_remote_notebook_probe(sess_key, quiet=False),
         )
         btn_probe_remote.pack(side="left", padx=(0, 6))
-        btn_stop = ttk.Button(action_row, text="⏹ 停止执行", style="Small.TButton")
+        btn_stop = ttk.Button(action_row, text="⏹ 停止当前执行", style="Small.TButton")
         btn_stop.pack(side="left", padx=(0, 6))
         btn_save_only = ttk.Button(action_row, text="💾 仅保存参数", style="Small.TButton")
         btn_save_only.pack(side="left", padx=(0, 6))
         btn_reload = ttk.Button(action_row, text="↻ 重载笔记参数", style="Small.TButton")
         btn_reload.pack(side="left")
+        ttk.Checkbutton(
+            action_row,
+            text="忙时自动中断",
+            variable=auto_interrupt_busy_var,
+            style="Surface.TCheckbutton",
+        ).pack(side="right")
 
         ttk.Label(
             top_bar,
             text=(
-                "💡 操作提示：「▶ 直接运行笔记」保存左侧参数并直接在当前会话内核执行勾选单元，右侧实时显示进度与结果；"
-                "「🌐 打开笔记手动运行」用浏览器打开 Colab 网页端手动点表单或查看 HTML 仪表盘。调试时可勾选「步骤 2」单独测试！"
+                "💡 操作提示：「▶ 运行勾选单元」保存左侧参数并执行已勾选的非监控单元（含监控单元时将在完成后自动启动右侧实时监控面板）；"
+                "也可在左侧单元卡片独立点击「▶ 运行」或「▶ 启动监控」，避免 while True 监控代码阻塞内核。"
             ),
-            foreground="#64748b",
-            wraplength=1060,
+            style="Muted.TLabel",
+            wraplength=1120,
             justify="left",
         ).pack(anchor="w", pady=(0, 6))
 
         # 外部公网 API 快捷栏
-        api_bar = ttk.Frame(top_bar)
+        api_bar = ttk.Frame(top_bar, style="Surface.TFrame")
         api_bar.pack(fill="x")
-        ttk.Label(api_bar, text="🌍 外部公网 API:", font=("Microsoft YaHei UI", 9, "bold")).pack(side="left", padx=(0, 6))
+        ttk.Label(api_bar, text="🌍 外部公网 API:", style="Surface.TLabel", font=(UI_FONT_FAMILY, 9, "bold")).pack(side="left", padx=(0, 6))
         api_entry = ttk.Entry(api_bar, textvariable=public_url_var, state="readonly")
         api_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
 
@@ -5693,19 +6332,35 @@ class ColabAutoApp:
         ttk.Button(api_bar, text="📋 复制公网 API", style="Small.TButton", command=_copy_pub_api).pack(side="left", padx=(0, 4))
         ttk.Button(api_bar, text="🌐 访问检测", style="Small.TButton", command=_visit_pub_api).pack(side="left")
 
-        # ---- 主双栏区域（左：单元选择 + 参数调试；右：实时输出控制台） ----
+        # ---- 主双栏区域（左：多单元独立运行卡片；右：实时输出 + 原生性能监控双标签页） ----
         paned = ttk.PanedWindow(win, orient="horizontal")
         paned.pack(fill="both", expand=True, padx=12, pady=(4, 12))
 
         left_frame = ttk.LabelFrame(paned, text="🎛️ 笔记单元与可选项调试", padding=(8, 6))
-        right_frame = ttk.LabelFrame(paned, text="📟 实时内核输出与运行状态", padding=(8, 6))
+        right_frame = ttk.LabelFrame(paned, text="📟 实时输出与性能监控", padding=(8, 6))
         paned.add(left_frame, weight=2)
         paned.add(right_frame, weight=3)
 
+        # 左侧快捷条
+        l_quick_bar = ttk.Frame(left_frame, style="Surface.TFrame")
+        l_quick_bar.pack(fill="x", pady=(0, 6))
+        btn_sel_all = ttk.Button(l_quick_bar, text="全选", style="Compact.TButton")
+        btn_sel_core = ttk.Button(l_quick_bar, text="仅核心", style="Compact.TButton")
+        btn_exp_all = ttk.Button(l_quick_bar, text="展开参数", style="Compact.TButton")
+        btn_col_all = ttk.Button(l_quick_bar, text="折叠参数", style="Compact.TButton")
+        btn_sel_all.pack(side="left", padx=(0, 4))
+        btn_sel_core.pack(side="left", padx=(0, 4))
+        btn_exp_all.pack(side="left", padx=(0, 4))
+        btn_col_all.pack(side="left")
+
         # 左侧滚动画布
-        l_canvas = tk.Canvas(left_frame, highlightthickness=0)
-        l_vsb = ttk.Scrollbar(left_frame, orient="vertical", command=l_canvas.yview)
-        l_inner = ttk.Frame(l_canvas)
+        l_body = ttk.Frame(left_frame, style="Surface.TFrame")
+        l_body.pack(fill="both", expand=True)
+        l_canvas = tk.Canvas(
+            l_body, highlightthickness=0, bd=0, bg=palette["surface"]
+        )
+        l_vsb = ttk.Scrollbar(l_body, orient="vertical", command=l_canvas.yview)
+        l_inner = ttk.Frame(l_canvas, style="Surface.TFrame")
         l_inner.bind("<Configure>", lambda _e: l_canvas.configure(scrollregion=l_canvas.bbox("all")))
         l_win = l_canvas.create_window((0, 0), window=l_inner, anchor="nw")
         l_canvas.bind("<Configure>", lambda e: l_canvas.itemconfigure(l_win, width=e.width))
@@ -5713,33 +6368,22 @@ class ColabAutoApp:
         l_canvas.pack(side="left", fill="both", expand=True)
         l_vsb.pack(side="right", fill="y")
 
-        # 局部鼠标滚轮：仅当指针悬停在左侧参数区时滚动左侧画布，不干扰右侧日志滚动
-        def _on_left_wheel(event: Any) -> None:
-            delta = int(-1 * (event.delta / 120)) if getattr(event, "delta", 0) else 0
-            if delta:
-                try:
-                    l_canvas.yview_scroll(delta, "units")
-                except tk.TclError:
-                    pass
+        # 局部鼠标滚轮：仅当指针位于左侧参数区时滚动左侧画布，不干扰右侧日志及主界面滚轮
+        _bind_dialog_canvas_mousewheel(win, l_canvas, scope_widget=left_frame)
 
-        l_canvas.bind("<Enter>", lambda _e: l_canvas.bind_all("<MouseWheel>", _on_left_wheel))
-        l_canvas.bind("<Leave>", lambda _e: l_canvas.unbind_all("<MouseWheel>"))
+        # ---- 右侧双标签页 Notebook ----
+        right_nb = ttk.Notebook(right_frame)
+        right_nb.pack(fill="both", expand=True)
 
-        def _on_dbg_destroy(event: Any) -> None:
-            if getattr(event, "widget", None) is win:
-                try:
-                    l_canvas.unbind_all("<MouseWheel>")
-                except tk.TclError:
-                    pass
+        # Tab 0: 实时内核输出
+        log_tab = ttk.Frame(right_nb, style="Surface.TFrame", padding=(4, 4))
+        right_nb.add(log_tab, text="📟 实时内核输出")
 
-        win.bind("<Destroy>", _on_dbg_destroy, add="+")
-
-        # 右侧控制台工具条 + 输出区
-        r_tb = ttk.Frame(right_frame)
+        r_tb = ttk.Frame(log_tab, style="Surface.TFrame")
         r_tb.pack(fill="x", pady=(0, 4))
-        ttk.Checkbutton(r_tb, text="自动滚屏", variable=auto_scroll_var).pack(side="left")
+        ttk.Checkbutton(r_tb, text="自动滚屏", variable=auto_scroll_var, style="Surface.TCheckbutton").pack(side="left")
 
-        log_box_frame = ttk.Frame(right_frame)
+        log_box_frame = ttk.Frame(log_tab, style="Surface.TFrame")
         log_box_frame.pack(fill="both", expand=True)
         dbg_text = tk.Text(
             log_box_frame,
@@ -5781,26 +6425,907 @@ class ColabAutoApp:
         ttk.Button(r_tb, text="🧹 清空输出", style="Small.TButton", command=_clear_dbg_log).pack(side="right")
         ttk.Button(r_tb, text="📋 复制输出", style="Small.TButton", command=_copy_dbg_log).pack(side="right", padx=(0, 6))
 
+        # Tab 1: 原生实时性能监控面板
+        perf_tab = ttk.Frame(right_nb, style="Surface.TFrame")
+        right_nb.add(perf_tab, text="📊 实时性能监控面板")
+
+        perf_canvas = tk.Canvas(
+            perf_tab, highlightthickness=0, bd=0, bg=palette["surface"]
+        )
+        perf_vsb = ttk.Scrollbar(perf_tab, orient="vertical", command=perf_canvas.yview)
+        perf_inner = ttk.Frame(perf_canvas, style="Surface.TFrame", padding=(8, 8))
+        perf_inner.bind("<Configure>", lambda _e: perf_canvas.configure(scrollregion=perf_canvas.bbox("all")))
+        perf_win = perf_canvas.create_window((0, 0), window=perf_inner, anchor="nw")
+        perf_canvas.bind("<Configure>", lambda e: perf_canvas.itemconfigure(perf_win, width=e.width))
+        perf_canvas.configure(yscrollcommand=perf_vsb.set)
+        perf_canvas.pack(side="left", fill="both", expand=True)
+        perf_vsb.pack(side="right", fill="y")
+        _bind_dialog_canvas_mousewheel(win, perf_canvas, scope_widget=perf_tab)
+
+        # 1) 监控控制条
+        perf_interval_var = tk.StringVar(master=win, value="5s")
+        perf_meta_var = tk.StringVar(master=win, value="更新: --:--:-- | 通道: -")
+
+        perf_ctrl_bar = ttk.Frame(perf_inner, style="Surface.TFrame")
+        perf_ctrl_bar.pack(fill="x", pady=(0, 8))
+        monitor_ctrl_btn = ttk.Button(perf_ctrl_bar, text="▶ 启动监控", style="Accent.TButton")
+        monitor_ctrl_btn.pack(side="left", padx=(0, 6))
+        refresh_now_btn = ttk.Button(perf_ctrl_bar, text="🔄 立即刷新", style="Small.TButton")
+        refresh_now_btn.pack(side="left", padx=(0, 8))
+        ttk.Label(perf_ctrl_bar, text="刷新间隔:", style="Surface.TLabel").pack(side="left", padx=(0, 4))
+        interval_combo = ttk.Combobox(
+            perf_ctrl_bar,
+            textvariable=perf_interval_var,
+            values=["2s", "3s", "5s", "10s", "15s"],
+            width=5,
+            state="readonly",
+        )
+        interval_combo.pack(side="left", padx=(0, 6))
+        perf_meta_lbl = ttk.Label(
+            perf_ctrl_bar, textvariable=perf_meta_var, style="Muted.TLabel", anchor="e"
+        )
+        perf_meta_lbl.pack(side="right", fill="x", expand=True)
+
+        # 2) 顶部服务状态卡片（深色高对比度看板卡片）
+        hero_card = tk.Frame(
+            perf_inner,
+            bg="#0F172A" if self.current_theme == "light" else "#0B1220",
+            highlightbackground="#1E293B" if self.current_theme == "light" else "#334155",
+            highlightthickness=1,
+            padx=12,
+            pady=10,
+        )
+        hero_card.pack(fill="x", pady=(0, 8))
+        hero_top = tk.Frame(hero_card, bg=hero_card.cget("bg"))
+        hero_top.pack(fill="x")
+        hero_title_var = tk.StringVar(master=win, value="Colab 运行时性能看板")
+        hero_title_lbl = tk.Label(
+            hero_top,
+            textvariable=hero_title_var,
+            bg=hero_card.cget("bg"),
+            fg="#F8FAFC",
+            font=(UI_FONT_FAMILY, 10, "bold"),
+            anchor="w",
+        )
+        hero_title_lbl.pack(side="left", fill="x", expand=True)
+        hero_pill_lbl = tk.Label(
+            hero_top,
+            text="⚪ 等待采集",
+            bg="#475569",
+            fg="#FFFFFF",
+            font=(UI_FONT_FAMILY, 8, "bold"),
+            padx=8,
+            pady=2,
+        )
+        hero_pill_lbl.pack(side="right")
+
+        hero_cfg_var = tk.StringVar(
+            master=win,
+            value=f"会话: {sess_key} · 点击「▶ 启动监控」或「🔄 立即刷新」采集实时状态",
+        )
+        hero_cfg_lbl = tk.Label(
+            hero_card,
+            textvariable=hero_cfg_var,
+            bg=hero_card.cget("bg"),
+            fg="#CBD5E1",
+            font=(UI_FONT_FAMILY, 8),
+            anchor="w",
+            justify="left",
+            wraplength=580,
+        )
+        hero_cfg_lbl.pack(fill="x", pady=(5, 0))
+
+        hero_hint_var = tk.StringVar(master=win, value="")
+        hero_hint_lbl = tk.Label(
+            hero_card,
+            textvariable=hero_hint_var,
+            bg=hero_card.cget("bg"),
+            fg="#FBBF24",
+            font=(UI_FONT_FAMILY, 8),
+            anchor="w",
+            justify="left",
+            wraplength=540,
+        )
+
+        def _on_hero_configure(event: tk.Event[Any]) -> None:
+            w = int(getattr(event, "width", 0) or 0)
+            if w <= 80:
+                return
+            target_wrap = max(220, w - 32)
+            try:
+                cur_wrap = int(hero_cfg_lbl.cget("wraplength"))
+                if abs(cur_wrap - target_wrap) >= 16:
+                    hero_cfg_lbl.configure(wraplength=target_wrap)
+                    hero_hint_lbl.configure(wraplength=target_wrap)
+            except (tk.TclError, ValueError):
+                pass
+
+        hero_card.bind("<Configure>", _on_hero_configure)
+
+        # 3) 2x2 核心 KPI 网格卡片
+        kpi_grid = ttk.Frame(perf_inner, style="Surface.TFrame")
+        kpi_grid.pack(fill="x", pady=(0, 8))
+        kpi_grid.columnconfigure(0, weight=1, uniform="kpi")
+        kpi_grid.columnconfigure(1, weight=1, uniform="kpi")
+
+        kpi_cards: list[dict[str, Any]] = []
+
+        def _make_kpi_card(
+            row: int,
+            col: int,
+            hdr_text_or_var: str | tk.StringVar,
+            init_val: str,
+            init_sub: str,
+            accent_key: str,
+        ) -> tuple[tk.StringVar, tk.StringVar]:
+            card = tk.Frame(
+                kpi_grid,
+                bg=palette["surface_alt"],
+                highlightbackground=palette["border"],
+                highlightthickness=1,
+                padx=10,
+                pady=8,
+            )
+            pad_x = (0, 4) if col == 0 else (4, 0)
+            pad_y = (0, 6) if row == 0 else (0, 0)
+            card.grid(row=row, column=col, sticky="nsew", padx=pad_x, pady=pad_y)
+            hdr_kw: dict[str, Any] = (
+                {"textvariable": hdr_text_or_var}
+                if isinstance(hdr_text_or_var, tk.StringVar)
+                else {"text": hdr_text_or_var}
+            )
+            hdr_lbl = tk.Label(
+                card,
+                bg=palette["surface_alt"],
+                fg=palette["fg_muted"],
+                font=(UI_FONT_FAMILY, 8),
+                anchor="w",
+                **hdr_kw,
+            )
+            hdr_lbl.pack(fill="x")
+            val_var = tk.StringVar(master=win, value=init_val)
+            val_lbl = tk.Label(
+                card,
+                textvariable=val_var,
+                bg=palette["surface_alt"],
+                fg=palette["fg"],
+                font=(UI_FONT_FAMILY, 13, "bold"),
+                anchor="w",
+            )
+            val_lbl.pack(fill="x", pady=(2, 2))
+            sub_var = tk.StringVar(master=win, value=init_sub)
+            sub_lbl = tk.Label(
+                card,
+                textvariable=sub_var,
+                bg=palette["surface_alt"],
+                fg=palette["fg_muted"],
+                font=(UI_FONT_FAMILY, 8),
+                anchor="w",
+            )
+            sub_lbl.pack(fill="x")
+            kpi_cards.append(
+                {
+                    "card": card,
+                    "hdr": hdr_lbl,
+                    "val": val_lbl,
+                    "sub": sub_lbl,
+                    "accent_key": accent_key,
+                }
+            )
+            return val_var, sub_var
+
+        kpi_tok_hdr_var = tk.StringVar(master=win, value="累计 Token 消耗 (0 次请求)")
+        kpi_draft_hdr_var = tk.StringVar(master=win, value="投机解码命中率 (-)")
+
+        kpi_decode_val_var, kpi_decode_sub_var = _make_kpi_card(
+            0, 0, "最近解码速率 (Decode)", "0.0 tok/s", "最近 Prompt 耗时: 0 ms", "decode"
+        )
+        kpi_tok_val_var, kpi_tok_sub_var = _make_kpi_card(
+            0, 1, kpi_tok_hdr_var, "0", "输入 0 · 输出 0", "tokens"
+        )
+        kpi_draft_val_var, kpi_draft_sub_var = _make_kpi_card(
+            1, 0, kpi_draft_hdr_var, "--", "对话缓存: --", "draft"
+        )
+        kpi_gpu_val_var, kpi_gpu_sub_var = _make_kpi_card(
+            1, 1, "GPU 利用率 / 温度 / 功耗", "0% · 0°C · 0W", "等待采集 GPU 信息", "gpu"
+        )
+
+        # 4) 双硬件资源进度条（Canvas 动态绘制）
+        bars_card = tk.Frame(
+            perf_inner,
+            bg=palette["surface_alt"],
+            highlightbackground=palette["border"],
+            highlightthickness=1,
+            padx=10,
+            pady=8,
+        )
+        bars_card.pack(fill="x", pady=(0, 8))
+
+        vram_hdr_row = tk.Frame(bars_card, bg=palette["surface_alt"])
+        vram_hdr_row.pack(fill="x")
+        vram_title_lbl = tk.Label(
+            vram_hdr_row,
+            text="GPU 显存 (VRAM)",
+            bg=palette["surface_alt"],
+            fg=palette["fg"],
+            font=(UI_FONT_FAMILY, 8, "bold"),
+            anchor="w",
+        )
+        vram_title_lbl.pack(side="left")
+        vram_val_var = tk.StringVar(master=win, value="0.0 / 0.0 GB (0.0%)")
+        vram_val_lbl = tk.Label(
+            vram_hdr_row,
+            textvariable=vram_val_var,
+            bg=palette["surface_alt"],
+            fg=palette["fg_muted"],
+            font=(MONO_FONT_FAMILY, 8),
+            anchor="e",
+        )
+        vram_val_lbl.pack(side="right")
+        vram_bar_canvas = tk.Canvas(
+            bars_card,
+            height=14,
+            highlightthickness=0,
+            bd=0,
+            bg="#E2E8F0" if self.current_theme == "light" else "#0F172A",
+        )
+        vram_bar_canvas.pack(fill="x", pady=(3, 8))
+
+        ram_hdr_row = tk.Frame(bars_card, bg=palette["surface_alt"])
+        ram_hdr_row.pack(fill="x")
+        ram_title_var = tk.StringVar(master=win, value="主机 RAM (含 PLE 表) · CPU 0%")
+        ram_title_lbl = tk.Label(
+            ram_hdr_row,
+            textvariable=ram_title_var,
+            bg=palette["surface_alt"],
+            fg=palette["fg"],
+            font=(UI_FONT_FAMILY, 8, "bold"),
+            anchor="w",
+        )
+        ram_title_lbl.pack(side="left")
+        ram_val_var = tk.StringVar(master=win, value="0.0 / 0.0 GB (0.0%)")
+        ram_val_lbl = tk.Label(
+            ram_hdr_row,
+            textvariable=ram_val_var,
+            bg=palette["surface_alt"],
+            fg=palette["fg_muted"],
+            font=(MONO_FONT_FAMILY, 8),
+            anchor="e",
+        )
+        ram_val_lbl.pack(side="right")
+        ram_bar_canvas = tk.Canvas(
+            bars_card,
+            height=14,
+            highlightthickness=0,
+            bd=0,
+            bg="#E2E8F0" if self.current_theme == "light" else "#0F172A",
+        )
+        ram_bar_canvas.pack(fill="x", pady=(3, 2))
+
+        bar_metrics_state = {"vram_pct": 0.0, "ram_pct": 0.0}
+
+        def _draw_single_progress(canvas: tk.Canvas, pct: float, fill_color: str) -> None:
+            try:
+                if not win.winfo_exists():
+                    return
+                w = int(canvas.winfo_width())
+                h = int(canvas.winfo_height())
+            except tk.TclError:
+                return
+            if w <= 8 or h <= 2:
+                return
+            canvas.delete("all")
+            track_bg = "#E2E8F0" if self.current_theme == "light" else "#0F172A"
+            canvas.configure(bg=track_bg)
+            canvas.create_rectangle(0, 0, w, h, fill=track_bg, outline="")
+            clamped = max(0.0, min(100.0, float(pct)))
+            fill_w = int(round(w * (clamped / 100.0)))
+            if fill_w > 0:
+                canvas.create_rectangle(0, 0, fill_w, h, fill=fill_color, outline="")
+
+        def _redraw_progress_bars() -> None:
+            v_pct = bar_metrics_state["vram_pct"]
+            r_pct = bar_metrics_state["ram_pct"]
+            _draw_single_progress(vram_bar_canvas, v_pct, _vram_bar_color(v_pct))
+            _draw_single_progress(ram_bar_canvas, r_pct, "#38bdf8")
+
+        vram_bar_canvas.bind("<Configure>", lambda _e: _redraw_progress_bars())
+        ram_bar_canvas.bind("<Configure>", lambda _e: _redraw_progress_bars())
+
+        # 5) 实时性能趋势折线图（Canvas, height=120, 最近 40 次采样）
+        chart_card = tk.Frame(
+            perf_inner,
+            bg=palette["surface_alt"],
+            highlightbackground=palette["border"],
+            highlightthickness=1,
+            padx=10,
+            pady=8,
+        )
+        chart_card.pack(fill="x", pady=(0, 4))
+
+        chart_hdr = tk.Frame(chart_card, bg=palette["surface_alt"])
+        chart_hdr.pack(fill="x", pady=(0, 4))
+        chart_title_lbl = tk.Label(
+            chart_hdr,
+            text="📈 实时性能趋势（最近 40 次采样）",
+            bg=palette["surface_alt"],
+            fg=palette["fg"],
+            font=(UI_FONT_FAMILY, 8, "bold"),
+            anchor="w",
+        )
+        chart_title_lbl.pack(side="left")
+        chart_peak_var = tk.StringVar(master=win, value="Peak: 0.0 tok/s")
+        chart_peak_lbl = tk.Label(
+            chart_hdr,
+            textvariable=chart_peak_var,
+            bg=palette["surface_alt"],
+            fg=palette["fg_muted"],
+            font=(MONO_FONT_FAMILY, 8, "bold"),
+            anchor="e",
+        )
+        chart_peak_lbl.pack(side="right")
+
+        legend_row = tk.Frame(chart_card, bg=palette["surface_alt"])
+        legend_row.pack(fill="x", pady=(0, 4))
+        legend_items: list[tk.Label] = []
+        for swatch_color, leg_text in (
+            ("#a78bfa", "GPU 利用率 %"),
+            ("#10b981", "VRAM 占用 %"),
+            ("#38bdf8", "Decode 速率 (归一化)"),
+        ):
+            sw = tk.Frame(legend_row, width=10, height=10, bg=swatch_color)
+            sw.pack_propagate(False)
+            sw.pack(side="left", padx=(0, 4), pady=2)
+            lg = tk.Label(
+                legend_row,
+                text=leg_text,
+                bg=palette["surface_alt"],
+                fg=palette["fg_muted"],
+                font=(UI_FONT_FAMILY, 8),
+            )
+            lg.pack(side="left", padx=(0, 12))
+            legend_items.append(lg)
+
+        chart_canvas = tk.Canvas(
+            chart_card,
+            height=120,
+            highlightthickness=0,
+            bd=0,
+            bg="#0F172A" if self.current_theme == "light" else "#0B1220",
+        )
+        chart_canvas.pack(fill="x")
+
+        def _redraw_perf_chart() -> None:
+            try:
+                if not win.winfo_exists():
+                    return
+                w = int(chart_canvas.winfo_width())
+                h = int(chart_canvas.winfo_height())
+            except tk.TclError:
+                return
+            if w <= 20 or h <= 20:
+                return
+            chart_canvas.delete("all")
+            plot_bg = "#0F172A" if self.current_theme == "light" else "#0B1220"
+            chart_canvas.configure(bg=plot_bg)
+            pad_l, pad_r, pad_t, pad_b = 34, 10, 10, 14
+            pw = max(10, w - pad_l - pad_r)
+            ph = max(10, h - pad_t - pad_b)
+
+            # 网格与百分比刻度
+            for pct_mark in (0, 25, 50, 75, 100):
+                y = pad_t + ph - (pct_mark / 100.0) * ph
+                chart_canvas.create_line(pad_l, y, pad_l + pw, y, fill="#1E293B", dash=(2, 3))
+                if pct_mark in (0, 50, 100):
+                    chart_canvas.create_text(
+                        pad_l - 4,
+                        y,
+                        text=f"{pct_mark}%",
+                        fill="#64748B",
+                        anchor="e",
+                        font=(MONO_FONT_FAMILY, 7),
+                    )
+
+            pts = list(perf_history)
+            max_decode = max((pt.get("decode_tok_s", 0.0) for pt in pts), default=0.0)
+            chart_peak_var.set(f"Peak: {max_decode:.1f} tok/s")
+
+            if not pts:
+                chart_canvas.create_text(
+                    pad_l + pw / 2,
+                    pad_t + ph / 2,
+                    text="暂无采样数据，启动监控或点击「立即刷新」开始采集",
+                    fill="#94A3B8",
+                    font=(UI_FONT_FAMILY, 8),
+                )
+                return
+
+            n_pts = len(pts)
+            denom = max(1, n_pts - 1)
+            xs = [pad_l + (pw * i / denom) for i in range(n_pts)] if n_pts > 1 else [pad_l + pw / 2]
+
+            series_specs: list[tuple[str, list[float]]] = [
+                ("#a78bfa", [max(0.0, min(100.0, pt.get("gpu_util_pct", 0.0))) for pt in pts]),
+                ("#10b981", [max(0.0, min(100.0, pt.get("vram_pct", 0.0))) for pt in pts]),
+                (
+                    "#38bdf8",
+                    [
+                        max(0.0, min(100.0, (pt.get("decode_tok_s", 0.0) / max_decode) * 100.0))
+                        if max_decode > 0.0
+                        else 0.0
+                        for pt in pts
+                    ],
+                ),
+            ]
+            for color, vals in series_specs:
+                coords: list[float] = []
+                for x_pos, val_pct in zip(xs, vals):
+                    y_pos = pad_t + ph - (val_pct / 100.0) * ph
+                    coords.extend((x_pos, y_pos))
+                if len(coords) >= 4:
+                    chart_canvas.create_line(
+                        *coords, fill=color, width=2, capstyle="round", joinstyle="round"
+                    )
+                elif len(coords) == 2:
+                    cx, cy = coords
+                    chart_canvas.create_oval(cx - 3, cy - 3, cx + 3, cy + 3, fill=color, outline="")
+
+        chart_canvas.bind("<Configure>", lambda _e: _redraw_perf_chart())
+
+        def _on_right_tab_changed(_e: Any = None) -> None:
+            try:
+                if win.winfo_exists() and right_nb.index(right_nb.select()) == 1:
+                    win.after_idle(_redraw_progress_bars)
+                    win.after_idle(_redraw_perf_chart)
+            except tk.TclError:
+                pass
+
+        right_nb.bind("<<NotebookTabChanged>>", _on_right_tab_changed)
+
         cell_check_vars: list[tuple[nb_runner.NotebookCellPlan, tk.BooleanVar]] = []
         param_bindings: list[tuple[nb_runner.NotebookParamField, tk.Variable]] = []
+        cell_controls: dict[int, dict[str, Any]] = {}
+        themed_cell_cards: list[dict[str, Any]] = []
+
+        def _read_monitor_interval_sec(cell_idx: int | None = None) -> float:
+            target_var: tk.Variable | None = None
+            fallback_var: tk.Variable | None = None
+            for pf, var in param_bindings:
+                if pf.name == "REFRESH_INTERVAL_SEC":
+                    if cell_idx is not None and pf.cell_index == cell_idx:
+                        target_var = var
+                        break
+                    if fallback_var is None:
+                        fallback_var = var
+            chosen = target_var or fallback_var
+            if chosen is not None:
+                try:
+                    return _parse_interval_seconds(chosen.get(), default=5.0)
+                except tk.TclError:
+                    pass
+            return _parse_interval_seconds(perf_state.get("interval_sec"), default=5.0)
+
+        def _sync_interval_ui_from_sec(sec: float, *, sync_left_param: bool = False) -> None:
+            clamped = _parse_interval_seconds(sec, default=5.0)
+            perf_state["interval_sec"] = clamped
+            perf_interval_var.set(_format_interval_label(clamped))
+            if sync_left_param:
+                txt_val = str(int(round(clamped))) if abs(clamped - round(clamped)) < 1e-6 else f"{clamped:g}"
+                for pf, var in param_bindings:
+                    if pf.name == "REFRESH_INTERVAL_SEC":
+                        try:
+                            if pf.kind == "dropdown" and pf.options:
+                                str_opts = [str(o) for o in pf.options]
+                                if txt_val in str_opts:
+                                    var.set(txt_val)
+                            else:
+                                var.set(txt_val)
+                        except tk.TclError:
+                            pass
+
+        def _sync_monitor_controls() -> None:
+            active = bool(perf_state.get("active"))
+            try:
+                if not win.winfo_exists():
+                    return
+                monitor_ctrl_btn.configure(text="⏹ 停止监控" if active else "▶ 启动监控")
+            except tk.TclError:
+                pass
+            for ctrl in cell_controls.values():
+                if not ctrl.get("is_monitor"):
+                    continue
+                try:
+                    if active:
+                        ctrl["action_btn"].configure(text="⏹ 停止监控", state="normal", command=stop_monitor)
+                        ctrl["status_lbl"].configure(text="📊 监控中", bg="#059669")
+                    else:
+                        ctrl["action_btn"].configure(
+                            text="▶ 启动监控",
+                            state="normal",
+                            command=lambda ci=ctrl["plan"].cell_index: _on_monitor_card_start(ci),
+                        )
+                        ctrl["status_lbl"].configure(text="📊 监控看板", bg="#0284c7")
+                except tk.TclError:
+                    pass
+
+        def _cancel_monitor_timer() -> None:
+            aid = perf_state.get("after_id")
+            if aid is not None:
+                try:
+                    win.after_cancel(aid)
+                except tk.TclError:
+                    pass
+                try:
+                    self.root.after_cancel(aid)
+                except tk.TclError:
+                    pass
+                self._after_ids.discard(aid)
+                perf_state["after_id"] = None
+
+        def _trigger_perf_poll(*, manual: bool = False) -> None:
+            if self._closing or win_close_evt.is_set():
+                return
+            if not manual and (not perf_state.get("active") or monitor_stop_evt.is_set()):
+                return
+            if perf_state.get("fetching"):
+                return
+            resolved_bin, env, opts = self._resolve_effective_bin()
+            perf_state["fetching"] = True
+            worker_stop = win_close_evt if manual else monitor_stop_evt
+
+            def _perf_worker() -> None:
+                try:
+                    collect_fn = getattr(nb_runner, "collect_session_performance_metrics", None)
+                    if collect_fn is None:
+                        metrics: dict[str, Any] = {
+                            "ok": False,
+                            "session_name": sess_key,
+                            "collected_at": _format_bjt_clock(self._clock())[-8:],
+                            "kernel_state": "UNKNOWN",
+                            "channel": "error",
+                            "error": "后端性能采集接口 collect_session_performance_metrics 未就绪",
+                        }
+                    else:
+                        metrics = collect_fn(
+                            resolved_bin,
+                            sess_key,
+                            env,
+                            opts,
+                            timeout=12.0,
+                            runner=self._runner,
+                            stop_event=worker_stop,
+                        )
+                except Exception as exc:
+                    metrics = {
+                        "ok": False,
+                        "session_name": sess_key,
+                        "collected_at": _format_bjt_clock(self._clock())[-8:],
+                        "kernel_state": "UNKNOWN",
+                        "channel": "error",
+                        "error": str(exc),
+                    }
+                if not self._closing and not win_close_evt.is_set():
+                    self._enqueue_event(("debug_win_perf", (sess_key, metrics)))
+
+            threading.Thread(
+                target=_perf_worker,
+                name=f"colab-dbg-perf-{sess_key}",
+                daemon=True,
+            ).start()
+
+        def _on_monitor_tick() -> None:
+            aid = perf_state.get("after_id")
+            if aid is not None:
+                self._after_ids.discard(aid)
+                perf_state["after_id"] = None
+            if self._closing or win_close_evt.is_set() or not perf_state.get("active") or monitor_stop_evt.is_set():
+                return
+            _trigger_perf_poll(manual=False)
+            _schedule_monitor_tick()
+
+        def _schedule_monitor_tick() -> None:
+            _cancel_monitor_timer()
+            if self._closing or win_close_evt.is_set() or not perf_state.get("active") or monitor_stop_evt.is_set():
+                return
+            delay_ms = max(1000, int(round(float(perf_state.get("interval_sec") or 5.0) * 1000)))
+            try:
+                if not win.winfo_exists():
+                    return
+                aid = win.after(delay_ms, _on_monitor_tick)
+                perf_state["after_id"] = aid
+                self._after_ids.add(aid)
+            except tk.TclError:
+                perf_state["after_id"] = None
+
+        def start_monitor() -> None:
+            if self._closing or win_close_evt.is_set():
+                return
+            try:
+                if not win.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            monitor_stop_evt.clear()
+            perf_state["active"] = True
+            _sync_monitor_controls()
+            _trigger_perf_poll(manual=False)
+            _schedule_monitor_tick()
+
+        def stop_monitor() -> None:
+            perf_state["active"] = False
+            monitor_stop_evt.set()
+            _cancel_monitor_timer()
+            _sync_monitor_controls()
+
+        def _toggle_monitor() -> None:
+            if perf_state.get("active"):
+                stop_monitor()
+            else:
+                start_monitor()
+
+        def _on_monitor_card_start(cell_idx: int) -> None:
+            sec = _read_monitor_interval_sec(cell_idx)
+            _sync_interval_ui_from_sec(sec)
+            try:
+                right_nb.select(perf_tab)
+            except tk.TclError:
+                pass
+            start_monitor()
+
+        def _on_interval_selected(_e: Any = None) -> None:
+            sec = _parse_interval_seconds(perf_interval_var.get(), default=5.0)
+            _sync_interval_ui_from_sec(sec, sync_left_param=True)
+            if perf_state.get("active"):
+                _schedule_monitor_tick()
+
+        monitor_ctrl_btn.configure(command=_toggle_monitor)
+        refresh_now_btn.configure(command=lambda: _trigger_perf_poll(manual=True))
+        interval_combo.bind("<<ComboboxSelected>>", _on_interval_selected)
+
+        def _apply_perf_metrics(metrics: Mapping[str, Any]) -> None:
+            perf_state["fetching"] = False
+            if not isinstance(metrics, Mapping):
+                return
+            perf_state["last_metrics"] = dict(metrics)
+            try:
+                if not win.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+
+            collected_at = str(metrics.get("collected_at") or "").strip() or _format_bjt_clock(self._clock())[-8:]
+            channel_raw = str(metrics.get("channel") or "-").strip().lower()
+            ch_labels = {
+                "ssh": "SSH 并发",
+                "exec": "内核 Exec",
+                "proxy_busy": "忙碌跳过",
+                "error": "错误",
+            }
+            ch_disp = ch_labels.get(channel_raw, channel_raw or "-")
+            perf_meta_var.set(f"更新: {collected_at} | 通道: {ch_disp}")
+
+            svc = str(metrics.get("service") or "").strip()
+            tag = str(metrics.get("strata_tag") or "").strip()
+            mid = str(metrics.get("model_id") or "").strip()
+            if svc and tag and tag not in svc:
+                title_base = f"{svc} ({tag})"
+            elif svc:
+                title_base = svc
+            elif tag:
+                title_base = f"Strata ({tag})"
+            else:
+                title_base = "Colab 运行时性能看板"
+            hero_title_var.set(f"{title_base} · {mid}" if mid else title_base)
+
+            ok = bool(metrics.get("ok"))
+            busy_skipped = bool(metrics.get("busy_skipped"))
+            service_online = bool(metrics.get("service_online"))
+            engine_state = str(metrics.get("engine_state") or "").strip().lower()
+
+            if busy_skipped:
+                pill_text, pill_bg = "⚡ 内核忙碌中", "#d97706"
+            elif service_online and engine_state == "inferring":
+                pill_text, pill_bg = "⚡ 正在推理", "#2563eb"
+            elif service_online:
+                pill_text, pill_bg = "🟢 空闲就绪", "#059669"
+            elif ok:
+                pill_text, pill_bg = "🔴 引擎离线/未部署", "#dc2626"
+            else:
+                pill_text, pill_bg = "❌ 采集失败", "#dc2626"
+            hero_pill_lbl.configure(text=pill_text, bg=pill_bg)
+
+            hero_cfg_var.set(_format_perf_config_summary(metrics, sess_key))
+
+            err_msg = str(metrics.get("error") or "").strip()
+            if busy_skipped:
+                hint_txt = "💡 内核正在执行推理或耗时任务，已跳过代码注入避免阻塞；配置 SSH 密钥后可无缝并发采集。"
+            elif err_msg:
+                hint_txt = f"⚠️ {err_msg}"
+            elif metrics.get("public_url"):
+                hint_txt = "🌍 外部公网 API 隧道已在线（地址已同步至顶部快捷栏）"
+            else:
+                hint_txt = ""
+            hero_hint_var.set(hint_txt)
+            if hint_txt:
+                if not hero_hint_lbl.winfo_manager():
+                    hero_hint_lbl.pack(fill="x", pady=(4, 0))
+            else:
+                if hero_hint_lbl.winfo_manager():
+                    hero_hint_lbl.pack_forget()
+
+            inf = metrics.get("inference") if isinstance(metrics.get("inference"), Mapping) else {}
+            gpu = metrics.get("gpu") if isinstance(metrics.get("gpu"), Mapping) else {}
+            host = metrics.get("host") if isinstance(metrics.get("host"), Mapping) else {}
+            prof = metrics.get("profile") if isinstance(metrics.get("profile"), Mapping) else {}
+
+            if not busy_skipped and (ok or not perf_state.get("has_valid_sample")):
+                if ok:
+                    perf_state["has_valid_sample"] = True
+                speed = _safe_float(inf.get("recent_decode_tok_s"), 0.0)
+                ttft = _safe_float(inf.get("recent_ttft_ms"), 0.0)
+                kpi_decode_val_var.set(f"{speed:.1f} tok/s")
+                kpi_decode_sub_var.set(f"最近 Prompt 耗时: {ttft:.0f} ms")
+
+                reqs = _safe_int(inf.get("total_reqs"), 0)
+                prompt_t = _safe_int(inf.get("total_prompt_tokens"), 0)
+                out_t = _safe_int(inf.get("total_output_tokens"), 0)
+                tot_t = (
+                    _safe_int(inf.get("total_tokens"), 0)
+                    if inf.get("total_tokens") not in (None, "")
+                    else (prompt_t + out_t)
+                )
+                kpi_tok_hdr_var.set(f"累计 Token 消耗 ({reqs} 次请求)")
+                kpi_tok_val_var.set(f"{tot_t:,}")
+                kpi_tok_sub_var.set(f"输入 {prompt_t:,} · 输出 {out_t:,}")
+
+                drafting_lbl = str(prof.get("drafting") or "").strip() or "-"
+                offered = _safe_int(inf.get("drafts_offered"), 0)
+                rate_pct = _safe_float(inf.get("draft_rate_pct"), 0.0)
+                conv_mib = inf.get("conv_cache_mib")
+                kpi_draft_hdr_var.set(f"投机解码命中率 ({drafting_lbl})")
+                kpi_draft_val_var.set(f"{rate_pct:.1f}%" if (offered > 0 or rate_pct > 0.0) else "--")
+                conv_str = f"{_safe_float(conv_mib):.1f} MiB" if conv_mib not in (None, "") else "--"
+                kpi_draft_sub_var.set(f"对话缓存: {conv_str}")
+
+                gpu_util = _safe_float(gpu.get("util_pct"), 0.0)
+                gpu_temp = _safe_float(gpu.get("temp_c"), 0.0)
+                pwr_draw = _safe_float(gpu.get("power_draw_w"), 0.0)
+                pwr_lim = _safe_float(gpu.get("power_limit_w"), 0.0)
+                gpu_name = str(gpu.get("name") or "N/A").strip()
+                pwr_str = f"{pwr_draw:.0f}/{pwr_lim:.0f}W" if pwr_lim > 0 else f"{pwr_draw:.0f}W"
+                kpi_gpu_val_var.set(f"{gpu_util:.0f}% · {gpu_temp:.0f}°C · {pwr_str}")
+                kpi_gpu_sub_var.set(gpu_name)
+
+                vram_used = _safe_float(gpu.get("mem_used_gb"), 0.0)
+                vram_total = _safe_float(gpu.get("mem_total_gb"), 0.0)
+                vram_pct = _safe_float(gpu.get("mem_pct"), 0.0)
+                if vram_pct <= 0.0 and vram_total > 0.0 and vram_used > 0.0:
+                    vram_pct = (vram_used / vram_total) * 100.0
+                vram_val_var.set(f"{vram_used:.1f} / {vram_total:.1f} GB ({vram_pct:.1f}%)")
+
+                ram_used = _safe_float(host.get("ram_used_gb"), 0.0)
+                ram_total = _safe_float(host.get("ram_total_gb"), 0.0)
+                ram_pct = _safe_float(host.get("ram_pct"), 0.0)
+                if ram_pct <= 0.0 and ram_total > 0.0 and ram_used > 0.0:
+                    ram_pct = (ram_used / ram_total) * 100.0
+                cpu_pct = _safe_float(host.get("cpu_pct"), 0.0)
+                ram_title_var.set(f"主机 RAM (含 PLE 表) · CPU {cpu_pct:.0f}%")
+                ram_val_var.set(f"{ram_used:.1f} / {ram_total:.1f} GB ({ram_pct:.1f}%)")
+
+                bar_metrics_state["vram_pct"] = vram_pct
+                bar_metrics_state["ram_pct"] = ram_pct
+                _redraw_progress_bars()
+
+                if ok:
+                    perf_history.append(
+                        {
+                            "gpu_util_pct": gpu_util,
+                            "vram_pct": vram_pct,
+                            "decode_tok_s": speed,
+                        }
+                    )
+                    _redraw_perf_chart()
+
+        def _apply_dbg_theme(pal: dict[str, Any]) -> None:
+            try:
+                if not win.winfo_exists():
+                    return
+                win.configure(bg=pal["surface"])
+                l_canvas.configure(bg=pal["surface"])
+                perf_canvas.configure(bg=pal["surface"])
+
+                is_light = pal is THEMES.get("light")
+                hero_bg = "#0F172A" if is_light else "#0B1220"
+                hero_border = "#1E293B" if is_light else "#334155"
+                hero_card.configure(bg=hero_bg, highlightbackground=hero_border)
+                hero_top.configure(bg=hero_bg)
+                hero_title_lbl.configure(bg=hero_bg)
+                hero_cfg_lbl.configure(bg=hero_bg)
+                hero_hint_lbl.configure(bg=hero_bg)
+
+                accent_map = {
+                    "decode": "#0284C7" if is_light else "#38BDF8",
+                    "tokens": pal["fg"],
+                    "draft": "#059669" if is_light else "#34D399",
+                    "gpu": "#7C3AED" if is_light else "#C084FC",
+                }
+                for kc in kpi_cards:
+                    kc["card"].configure(bg=pal["surface_alt"], highlightbackground=pal["border"])
+                    kc["hdr"].configure(bg=pal["surface_alt"], fg=pal["fg_muted"])
+                    kc["val"].configure(bg=pal["surface_alt"], fg=accent_map.get(kc["accent_key"], pal["fg"]))
+                    kc["sub"].configure(bg=pal["surface_alt"], fg=pal["fg_muted"])
+
+                for w_bg in (bars_card, vram_hdr_row, ram_hdr_row, chart_card, chart_hdr, legend_row):
+                    w_bg.configure(bg=pal["surface_alt"])
+                bars_card.configure(highlightbackground=pal["border"])
+                chart_card.configure(highlightbackground=pal["border"])
+                vram_title_lbl.configure(bg=pal["surface_alt"], fg=pal["fg"])
+                vram_val_lbl.configure(bg=pal["surface_alt"], fg=pal["fg_muted"])
+                ram_title_lbl.configure(bg=pal["surface_alt"], fg=pal["fg"])
+                ram_val_lbl.configure(bg=pal["surface_alt"], fg=pal["fg_muted"])
+                chart_title_lbl.configure(bg=pal["surface_alt"], fg=pal["fg"])
+                chart_peak_lbl.configure(bg=pal["surface_alt"], fg=pal["fg_muted"])
+                for lg in legend_items:
+                    lg.configure(bg=pal["surface_alt"], fg=pal["fg_muted"])
+
+                for tc in themed_cell_cards:
+                    tc["card"].configure(bg=pal["surface"], highlightbackground=pal["border"])
+                    tc["hdr"].configure(bg=pal["surface"])
+                    tc["meta"].configure(bg=pal["surface"])
+                    tc["title"].configure(bg=pal["surface"], fg=pal["fg"])
+                    tc["role"].configure(bg=pal["surface"], fg=pal["fg_muted"])
+
+                _redraw_progress_bars()
+                _redraw_perf_chart()
+            except tk.TclError:
+                pass
+
+        dbg_theme_key = id(win)
+        self._dialog_theme_updaters[dbg_theme_key] = _apply_dbg_theme
+
+        def _sync_idle_controls() -> None:
+            for idx, ctrl in cell_controls.items():
+                if ctrl.get("is_monitor"):
+                    continue
+                try:
+                    ctrl["action_btn"].configure(
+                        text="▶ 运行",
+                        state="normal",
+                        command=lambda ci=idx: _run_cells([ci]),
+                    )
+                except tk.TclError:
+                    pass
 
         def _populate_left_panel() -> None:
             for child in l_inner.winfo_children():
                 child.destroy()
             cell_check_vars.clear()
             param_bindings.clear()
+            cell_controls.clear()
+            themed_cell_cards.clear()
 
+            cur_pal = THEMES[self.current_theme]
             cur_raw = nb_runner._strip_path_quotes(self.auto_run_notebook_path_var.get())
             cur_path = Path(cur_raw) if cur_raw else None
+            cur_name = (
+                cur_path.name
+                if (cur_path is not None and cur_path.name)
+                else (cur_raw or "未指定笔记本")
+            )
+            try:
+                win.title(f"📋 笔记状态与调试控制台 - {sess_key} ({cur_name})")
+                title_info_var.set(f"会话: {sess_key}  |  笔记: {cur_name}")
+            except tk.TclError:
+                pass
             if cur_path is None or not cur_path.is_file() or cur_path.suffix.lower() != ".ipynb":
                 ttk.Label(
                     l_inner,
                     text=(
                         f"当前路径不是本地 .ipynb 文件（{cur_raw or '未配置'}）。\n"
-                        "仍可点击上方「▶ 直接运行笔记」或「🌐 打开笔记手动运行」，\n"
-                        "如需调试表单选项，请在主界面选择本地 .ipynb 文件后点「🔄 刷新参数」。"
+                        "仍可点击上方「▶ 运行勾选单元」或「🌐 打开笔记手动运行」，\n"
+                        "如需调试表单选项，请在主界面选择本地 .ipynb 文件后点「↻ 重载笔记参数」。"
                     ),
-                    foreground="#64748b",
+                    style="Muted.TLabel",
                     wraplength=390,
                     justify="left",
                 ).pack(anchor="w", padx=6, pady=8)
@@ -5808,75 +7333,276 @@ class ColabAutoApp:
 
             plans = nb_runner.inspect_ipynb_plan(cur_path)
             if not plans:
-                ttk.Label(l_inner, text="未在笔记本中检测到代码单元。", foreground="#64748b").pack(anchor="w", padx=6, pady=8)
+                ttk.Label(l_inner, text="未在笔记本中检测到代码单元。", style="Muted.TLabel").pack(anchor="w", padx=6, pady=8)
                 return
 
-            # 1) 单元勾选区
-            ttk.Label(
-                l_inner,
-                text="📦 勾选要由内核执行的单元（默认仅勾核心启动单元）:",
-                font=("Microsoft YaHei UI", 9, "bold"),
-            ).pack(anchor="w", padx=4, pady=(2, 4))
+            cur_entry = self._debug_windows.get(sess_key) or {}
+            is_running_now = bool(cur_entry.get("running"))
+            running_set = set(cur_entry.get("running_cells") or ())
+
+            raw_scope_val = str(self.auto_run_cell_scope_var.get() or "").strip()
+            cur_scope = (
+                "selected"
+                if raw_scope_val.lower() == "selected"
+                else self._label_to_key(
+                    raw_scope_val,
+                    cfg_mod.AUTO_RUN_CELL_SCOPE_LABELS,
+                    "all",
+                )
+            )
+            cfg_selected: set[int] = set()
+            raw_cells_spec = str(self.auto_run_cells_var.get() or "").strip()
+            if cur_scope == "selected" and raw_cells_spec:
+                try:
+                    cfg_selected = set(cfg_mod.parse_auto_run_cells_spec(raw_cells_spec))
+                except ValueError:
+                    cfg_selected = set()
 
             for c_plan in plans:
-                c_var = tk.BooleanVar(master=win, value=not c_plan.skipped)
-                if c_plan.skipped and ("监控" in c_plan.title or "看板" in c_plan.title):
-                    suffix = "（默认跳过·持续循环监控，建议网页端运行）"
-                elif c_plan.skipped:
-                    suffix = "（默认跳过·可选测试，可勾选单独调试）"
-                else:
-                    suffix = "（核心单元·默认运行）"
-                ttk.Checkbutton(
-                    l_inner,
-                    text=f"单元 {c_plan.cell_index}: {c_plan.title[:34]} {suffix}",
-                    variable=c_var,
-                ).pack(anchor="w", padx=8, pady=2)
+                is_monitor = bool(getattr(c_plan, "is_monitor_cell", False))
+                default_checked = (
+                    (c_plan.cell_index in cfg_selected)
+                    if cfg_selected
+                    else (not c_plan.skipped)
+                )
+                c_var = tk.BooleanVar(master=win, value=default_checked)
                 cell_check_vars.append((c_plan, c_var))
 
-            ttk.Separator(l_inner, orient="horizontal").pack(fill="x", pady=(8, 6))
-
-            # 2) 参数配置区
-            for c_plan in plans:
-                if not c_plan.params:
-                    continue
-                ttk.Label(
+                card = tk.Frame(
                     l_inner,
-                    text=f"⚙️ 单元 {c_plan.cell_index} 参数选项 · {c_plan.title[:30]}",
-                    font=("Microsoft YaHei UI", 9, "bold"),
-                ).pack(anchor="w", padx=4, pady=(4, 4))
-                p_grid = ttk.Frame(l_inner)
-                p_grid.pack(fill="x", padx=4, pady=(0, 6))
-                p_grid.columnconfigure(1, weight=1)
-                r = 0
-                for pf in c_plan.params:
-                    ttk.Label(p_grid, text=pf.name, width=21, anchor="w").grid(
-                        row=r, column=0, sticky="w", padx=(2, 6), pady=2
-                    )
-                    if pf.kind == "boolean":
-                        v: tk.Variable = tk.BooleanVar(master=win, value=bool(pf.value))
-                        ttk.Checkbutton(p_grid, text=pf.comment[:46] or "启用", variable=v).grid(
-                            row=r, column=1, sticky="w", pady=2
-                        )
-                    elif pf.kind in ("dropdown", "combo") and pf.options:
-                        v = tk.StringVar(master=win, value=str(pf.value))
-                        ttk.Combobox(
-                            p_grid,
-                            textvariable=v,
-                            values=[str(o) for o in pf.options],
-                            state="normal" if pf.kind == "combo" else "readonly",
-                        ).grid(row=r, column=1, sticky="ew", pady=2)
+                    bg=cur_pal["surface"],
+                    highlightbackground=cur_pal["border"],
+                    highlightthickness=1,
+                    bd=0,
+                )
+                card.pack(fill="x", padx=2, pady=(0, 8))
+
+                hdr_row = tk.Frame(card, bg=cur_pal["surface"])
+                hdr_row.pack(fill="x", padx=6, pady=(6, 2))
+                hdr_row.columnconfigure(1, weight=1)
+
+                ttk.Checkbutton(hdr_row, variable=c_var, style="Surface.TCheckbutton").grid(
+                    row=0, column=0, sticky="nw", padx=(0, 4)
+                )
+                title_lbl = tk.Label(
+                    hdr_row,
+                    text=f"单元 {c_plan.cell_index}: {c_plan.title}",
+                    bg=cur_pal["surface"],
+                    fg=cur_pal["fg"],
+                    font=(UI_FONT_FAMILY, 9, "bold"),
+                    anchor="w",
+                    justify="left",
+                    wraplength=210,
+                )
+                title_lbl.grid(row=0, column=1, sticky="ew", padx=(0, 6))
+                title_lbl.bind("<Button-1>", lambda _e, v=c_var: v.set(not v.get()))
+
+                if is_monitor:
+                    mon_active = bool(perf_state.get("active"))
+                    init_badge = ("📊 监控中", "#059669") if mon_active else ("📊 监控看板", "#0284c7")
+                    btn_text = "⏹ 停止监控" if mon_active else "▶ 启动监控"
+                    btn_state = "normal"
+                    btn_cmd = stop_monitor if mon_active else (lambda ci=c_plan.cell_index: _on_monitor_card_start(ci))
+                else:
+                    if is_running_now and c_plan.cell_index in running_set:
+                        init_badge = ("⚡ 运行中", "#d97706")
+                        btn_text = "⏹ 停止"
+                        btn_state = "normal"
+                        btn_cmd = _stop_current_run
+                    elif is_running_now:
+                        init_badge = ("⚪ 空闲", "#475569")
+                        btn_text = "▶ 运行"
+                        btn_state = "disabled"
+                        btn_cmd = lambda ci=c_plan.cell_index: _run_cells([ci])
                     else:
-                        v = tk.StringVar(master=win, value=str(pf.value))
-                        ttk.Entry(p_grid, textvariable=v, show="*" if pf.is_secret else "").grid(
-                            row=r, column=1, sticky="ew", pady=2
+                        init_badge = ("⚪ 空闲", "#475569")
+                        btn_text = "▶ 运行"
+                        btn_state = "normal"
+                        btn_cmd = lambda ci=c_plan.cell_index: _run_cells([ci])
+
+                cell_status_lbl = tk.Label(
+                    hdr_row,
+                    text=init_badge[0],
+                    bg=init_badge[1],
+                    fg="#ffffff",
+                    font=(UI_FONT_FAMILY, 8, "bold"),
+                    padx=6,
+                    pady=1,
+                )
+                cell_status_lbl.grid(row=0, column=2, sticky="ne", padx=(0, 4))
+
+                cell_action_btn = ttk.Button(
+                    hdr_row,
+                    text=btn_text,
+                    style="Compact.TButton",
+                    state=btn_state,
+                    command=btn_cmd,
+                )
+                cell_action_btn.grid(row=0, column=3, sticky="ne")
+
+                meta_row = tk.Frame(card, bg=cur_pal["surface"])
+                meta_row.pack(fill="x", padx=8, pady=(0, 4))
+                if is_monitor:
+                    role_text = "性能监控 · 原生看板轮询（不阻塞内核）"
+                elif c_plan.skipped:
+                    role_text = "可选单元 · 默认跳过（可单独勾选调试）"
+                else:
+                    role_text = "核心单元 · 默认运行"
+                role_lbl = tk.Label(
+                    meta_row,
+                    text=role_text,
+                    bg=cur_pal["surface"],
+                    fg=cur_pal["fg_muted"],
+                    font=(UI_FONT_FAMILY, 8),
+                    anchor="w",
+                )
+                role_lbl.pack(side="left", fill="x", expand=True)
+
+                themed_cell_cards.append(
+                    {
+                        "card": card,
+                        "hdr": hdr_row,
+                        "meta": meta_row,
+                        "title": title_lbl,
+                        "role": role_lbl,
+                    }
+                )
+
+                p_grid: ttk.Frame | None = None
+                toggle_btn: ttk.Button | None = None
+                expanded_default = False
+                set_expanded_fn: Callable[[bool], None] | None = None
+
+                if c_plan.params:
+                    n_params = len(c_plan.params)
+                    expanded_default = (not c_plan.skipped) or (n_params <= 3)
+                    p_grid = ttk.Frame(card, style="Surface.TFrame")
+                    p_grid.columnconfigure(1, weight=1)
+                    r = 0
+                    for pf in c_plan.params:
+                        ttk.Label(p_grid, text=pf.name, width=21, anchor="w", style="Surface.TLabel").grid(
+                            row=r, column=0, sticky="w", padx=(2, 6), pady=2
                         )
-                    param_bindings.append((pf, v))
-                    r += 1
-                    if pf.comment and pf.kind != "boolean":
-                        ttk.Label(p_grid, text=pf.comment, foreground="#64748b", wraplength=300, justify="left").grid(
-                            row=r, column=1, sticky="w", pady=(0, 3)
-                        )
+                        if pf.kind == "boolean":
+                            v: tk.Variable = tk.BooleanVar(master=win, value=bool(pf.value))
+                            ttk.Checkbutton(p_grid, text=pf.comment[:46] or "启用", variable=v, style="Surface.TCheckbutton").grid(
+                                row=r, column=1, sticky="w", pady=2
+                            )
+                        elif pf.kind in ("dropdown", "combo") and pf.options:
+                            v = tk.StringVar(master=win, value=str(pf.value))
+                            ttk.Combobox(
+                                p_grid,
+                                textvariable=v,
+                                values=[str(o) for o in pf.options],
+                                state="normal" if pf.kind == "combo" else "readonly",
+                            ).grid(row=r, column=1, sticky="ew", pady=2)
+                        else:
+                            v = tk.StringVar(master=win, value=str(pf.value))
+                            ttk.Entry(p_grid, textvariable=v, show="*" if pf.is_secret else "").grid(
+                                row=r, column=1, sticky="ew", pady=2
+                            )
+                        param_bindings.append((pf, v))
                         r += 1
+                        if pf.comment and pf.kind != "boolean":
+                            ttk.Label(p_grid, text=pf.comment, style="Muted.TLabel", wraplength=210, justify="left").grid(
+                                row=r, column=1, sticky="w", pady=(0, 3)
+                            )
+                            r += 1
+
+                    toggle_btn = ttk.Button(
+                        meta_row,
+                        text=f"▾ 参数({n_params})" if expanded_default else f"▸ 参数({n_params})",
+                        style="Compact.TButton",
+                    )
+                    toggle_btn.pack(side="right")
+
+                    ctrl_ref: dict[str, Any] = {
+                        "plan": c_plan,
+                        "var": c_var,
+                        "is_monitor": is_monitor,
+                        "card": card,
+                        "status_lbl": cell_status_lbl,
+                        "action_btn": cell_action_btn,
+                        "params_frame": p_grid,
+                        "params_toggle_btn": toggle_btn,
+                        "params_expanded": expanded_default,
+                    }
+
+                    def _set_expanded(
+                        expand: bool,
+                        *,
+                        _grid: ttk.Frame = p_grid,
+                        _btn: ttk.Button = toggle_btn,
+                        _n: int = n_params,
+                        _ctrl: dict[str, Any] = ctrl_ref,
+                    ) -> None:
+                        _ctrl["params_expanded"] = bool(expand)
+                        if expand:
+                            if not _grid.winfo_manager():
+                                _grid.pack(fill="x", padx=6, pady=(2, 6))
+                            _btn.configure(text=f"▾ 参数({_n})")
+                        else:
+                            if _grid.winfo_manager():
+                                _grid.pack_forget()
+                            _btn.configure(text=f"▸ 参数({_n})")
+                        try:
+                            l_inner.update_idletasks()
+                            l_canvas.configure(scrollregion=l_canvas.bbox("all"))
+                        except tk.TclError:
+                            pass
+
+                    ctrl_ref["set_params_expanded"] = _set_expanded
+                    toggle_btn.configure(command=lambda _c=ctrl_ref, _fn=_set_expanded: _fn(not _c["params_expanded"]))
+                    if expanded_default:
+                        p_grid.pack(fill="x", padx=6, pady=(2, 6))
+                    cell_controls[c_plan.cell_index] = ctrl_ref
+                else:
+                    cell_controls[c_plan.cell_index] = {
+                        "plan": c_plan,
+                        "var": c_var,
+                        "is_monitor": is_monitor,
+                        "card": card,
+                        "status_lbl": cell_status_lbl,
+                        "action_btn": cell_action_btn,
+                        "params_frame": None,
+                        "params_toggle_btn": None,
+                        "params_expanded": False,
+                        "set_params_expanded": None,
+                    }
+
+            if not perf_state.get("active"):
+                _sync_interval_ui_from_sec(_read_monitor_interval_sec())
+            if is_running_now:
+                for idx, ctrl in cell_controls.items():
+                    if not ctrl.get("is_monitor") and idx not in running_set:
+                        try:
+                            ctrl["action_btn"].configure(state="disabled")
+                        except tk.TclError:
+                            pass
+            try:
+                l_inner.update_idletasks()
+                l_canvas.configure(scrollregion=l_canvas.bbox("all"))
+            except tk.TclError:
+                pass
+
+        def _select_all_cells() -> None:
+            for _plan, var in cell_check_vars:
+                var.set(True)
+
+        def _select_core_cells() -> None:
+            for plan, var in cell_check_vars:
+                var.set(not plan.skipped)
+
+        def _set_all_params_expanded(expand: bool) -> None:
+            for ctrl in cell_controls.values():
+                fn = ctrl.get("set_params_expanded")
+                if callable(fn):
+                    fn(expand)
+
+        btn_sel_all.configure(command=_select_all_cells)
+        btn_sel_core.configure(command=_select_core_cells)
+        btn_exp_all.configure(command=lambda: _set_all_params_expanded(True))
+        btn_col_all.configure(command=lambda: _set_all_params_expanded(False))
 
         def _save_left_params(*, silent_if_none: bool = False) -> bool:
             cur_raw = nb_runner._strip_path_quotes(self.auto_run_notebook_path_var.get())
@@ -5890,14 +7616,7 @@ class ColabAutoApp:
                 if pf.kind == "boolean":
                     updates[(pf.cell_index, pf.name)] = bool(var.get())
                 elif pf.is_raw:
-                    raw_s = str(var.get()).strip()
-                    try:
-                        updates[(pf.cell_index, pf.name)] = int(raw_s)
-                    except ValueError:
-                        try:
-                            updates[(pf.cell_index, pf.name)] = float(raw_s)
-                        except ValueError:
-                            updates[(pf.cell_index, pf.name)] = raw_s
+                    updates[(pf.cell_index, pf.name)] = _parse_raw_param_input(var.get())
                 else:
                     updates[(pf.cell_index, pf.name)] = str(var.get())
             try:
@@ -5912,8 +7631,9 @@ class ColabAutoApp:
             entry = self._debug_windows.get(sess_key) or {}
             known_url = entry.get("session_url")
             if known_url:
-                self._append_debug_window_line(sess_key, "INFO", f"[网页打开] 正在浏览器打开手动运行地址: {known_url}")
-                grabber.open_session_in_browser(known_url, opener=self._browser_opener, clock=self._clock, log_callback=self.append_log)
+                manual_url = nb_runner.strip_autorun_hash(str(known_url))
+                self._append_debug_window_line(sess_key, "INFO", f"[网页打开] 正在浏览器打开手动运行地址: {manual_url}")
+                grabber.open_session_in_browser(manual_url, opener=self._browser_opener, clock=self._clock, log_callback=self.append_log)
                 return
             resolved_bin, env, opts = self._resolve_effective_bin()
             cfg = self.build_config_from_ui()
@@ -5938,41 +7658,231 @@ class ColabAutoApp:
                 if not url:
                     self._enqueue_event(("debug_win_log", (sess_key, "WARN", f"[网页打开] 无法获取会话 {sess_key} 的网页链接。")))
                     return
-                self._enqueue_event(("debug_win_url", (sess_key, url)))
-                self._enqueue_event(("debug_win_log", (sess_key, "SUCCESS", f"[网页打开] 已在浏览器打开（手动运行模式）: {url}")))
-                grabber.open_session_in_browser(url, opener=self._browser_opener, clock=self._clock, log_callback=lambda l, m: self._enqueue_event(("log", (l, m))))
+                manual_url = nb_runner.strip_autorun_hash(url)
+                self._enqueue_event(("debug_win_url", (sess_key, manual_url)))
+                self._enqueue_event(("debug_win_log", (sess_key, "SUCCESS", f"[网页打开] 已在浏览器打开（手动运行模式）: {manual_url}")))
+                grabber.open_session_in_browser(manual_url, opener=self._browser_opener, clock=self._clock, log_callback=lambda l, m: self._enqueue_event(("log", (l, m))))
 
             threading.Thread(target=_resolve_and_open, name=f"colab-dbg-web-{sess_key}", daemon=True).start()
 
         def _stop_current_run() -> None:
             run_stop_evt.set()
             cur_entry = self._debug_windows.get(sess_key)
+            was_running = bool((cur_entry or {}).get("running"))
             if cur_entry and cur_entry.get("post_grab_auto") and self._stop_event is not None:
                 self._stop_event.set()
+            running_set = set((cur_entry or {}).get("running_cells") or ())
+            for idx in running_set:
+                ctrl = cell_controls.get(idx)
+                if ctrl and not ctrl.get("is_monitor"):
+                    try:
+                        ctrl["status_lbl"].configure(text="⏹ 正在停止...", bg="#dc2626")
+                    except tk.TclError:
+                        pass
             self._set_debug_window_status(sess_key, "⏹ 正在停止...", "#dc2626")
-            self._append_debug_window_line(sess_key, "WARN", "[操作] 已发送停止信号，正在中止当前内核执行（不会释放 GPU 会话）...")
+            self._append_debug_window_line(
+                sess_key,
+                "WARN",
+                "[操作] 已发送停止信号，正在向远端内核发送中断 (SIGINT) 并中止等待（不会释放 GPU 会话）...",
+            )
 
-        def _run_directly() -> None:
+            _, _, opts = self._resolve_effective_bin()
+            interrupt_fn = getattr(ops, "interrupt_session_kernel", None)
+
+            def _interrupt_worker() -> None:
+                if self._closing or win_close_evt.is_set():
+                    return
+                if interrupt_fn is None:
+                    ok_int, msg_int = False, "后端远端中断接口 interrupt_session_kernel 未就绪"
+                else:
+                    try:
+                        ok_int, msg_int = interrupt_fn(sess_key, opts, timeout=10.0)
+                    except Exception as exc:
+                        ok_int, msg_int = False, str(exc)
+                if self._closing or win_close_evt.is_set():
+                    return
+                if ok_int:
+                    self._enqueue_event(("debug_win_log", (sess_key, "SUCCESS", f"[远端中断] {msg_int}")))
+                elif self._runner is not subprocess.run and (
+                    "未找到本地会话代理" in msg_int or "无效" in msg_int
+                ):
+                    self._enqueue_event(
+                        ("debug_win_log", (sess_key, "INFO", f"[远端中断] {msg_int}（已通过本地停止信号中止等待）"))
+                    )
+                else:
+                    self._enqueue_event(("debug_win_log", (sess_key, "WARN", f"[远端中断] {msg_int}")))
+                if not was_running:
+                    self._enqueue_event(("debug_win_interrupt_done", (sess_key, ok_int, msg_int)))
+
+            threading.Thread(
+                target=_interrupt_worker,
+                name=f"colab-dbg-int-{sess_key}",
+                daemon=True,
+            ).start()
+
+        def _on_run_done(res: Any) -> None:
+            cur_entry = self._debug_windows.get(sess_key)
+            prev_running = set((cur_entry or {}).get("running_cells") or ())
+            if cur_entry is not None:
+                cur_entry["running"] = False
+                cur_entry["post_grab_auto"] = False
+                cur_entry["running_cells"] = set()
+            ok = bool(getattr(res, "ok", False))
+            detail = str(getattr(res, "detail", "") or "")
+            source = str(getattr(res, "source", "") or "")
+            stopped = (not ok) and (
+                "已收到停止信号" in detail
+                or "已手动停止" in detail
+                or run_stop_evt.is_set()
+            )
+            is_kernel_busy = (not ok) and (not stopped) and (source == "kernel_busy")
+            if ok:
+                badge_text, badge_bg = "✅ 完成", "#059669"
+            elif stopped:
+                badge_text, badge_bg = "⏹ 已停", "#64748b"
+            elif is_kernel_busy:
+                badge_text, badge_bg = "⚠️ 内核正忙", "#d97706"
+            else:
+                badge_text, badge_bg = "❌ 失败", "#dc2626"
+
+            for idx, ctrl in cell_controls.items():
+                if ctrl.get("is_monitor"):
+                    continue
+                try:
+                    ctrl["action_btn"].configure(
+                        text="▶ 运行",
+                        state="normal",
+                        command=lambda ci=idx: _run_cells([ci]),
+                    )
+                    if idx in prev_running:
+                        ctrl["status_lbl"].configure(text=badge_text, bg=badge_bg)
+                except tk.TclError:
+                    pass
+
+            try:
+                if win.winfo_exists():
+                    if ok:
+                        cur_pub = (self._session_nb_states.get(sess_key) or {}).get("public_url") or ""
+                        self._set_debug_window_status(sess_key, "🟢 服务在线" if cur_pub else "✅ 执行完成", "#059669")
+                    elif stopped:
+                        self._set_debug_window_status(sess_key, "⏹ 已手动停止", "#64748b")
+                    elif is_kernel_busy:
+                        self._set_debug_window_status(sess_key, "⚠️ 内核正忙", "#d97706")
+                    else:
+                        self._set_debug_window_status(sess_key, "❌ 执行失败", "#dc2626")
+            except tk.TclError:
+                pass
+
+            pending_mon = bool(perf_state.pop("pending_start_after_run", False))
+            pending_mon_idx = perf_state.pop("pending_monitor_cell_idx", None)
+            if pending_mon and ok and not stopped and not self._closing and not win_close_evt.is_set():
+                sec = _read_monitor_interval_sec(pending_mon_idx)
+                _sync_interval_ui_from_sec(sec)
+                try:
+                    right_nb.select(perf_tab)
+                except tk.TclError:
+                    pass
+                start_monitor()
+
+        def _run_cells(cell_indices: list[int] | None = None) -> None:
             entry = self._debug_windows.get(sess_key)
             if entry and entry.get("running"):
-                self._append_debug_window_line(sess_key, "WARN", "[提示] 当前会话已有内核任务正在运行，请等待完成或先点击「⏹ 停止执行」。")
+                self._append_debug_window_line(sess_key, "WARN", "[提示] 当前会话已有内核任务正在运行，请等待完成或先点击「⏹ 停止当前执行」。")
                 return
             if not _save_left_params(silent_if_none=True):
                 return
-            selected = [c.cell_index for c, v in cell_check_vars if v.get()] if cell_check_vars else None
-            if cell_check_vars and not selected:
-                self._append_debug_window_line(sess_key, "WARN", "[提示] 请至少在左侧勾选 1 个要执行的代码单元！")
-                return
+
+            selected: list[int] | None
+            perf_state["pending_start_after_run"] = False
+            perf_state.pop("pending_monitor_cell_idx", None)
+
+            if cell_indices is not None:
+                req_indices = [int(i) for i in cell_indices]
+                mon_indices = [
+                    i for i in req_indices
+                    if bool((cell_controls.get(i) or {}).get("is_monitor"))
+                ]
+                exec_indices = [i for i in req_indices if i not in mon_indices]
+                if mon_indices:
+                    self._append_debug_window_line(
+                        sess_key,
+                        "INFO",
+                        f"[性能监控] 监控单元 {mon_indices} 将通过右侧「📊 实时性能监控面板」原生采集，不注入内核循环。",
+                    )
+                    if not exec_indices:
+                        sec = _read_monitor_interval_sec(mon_indices[0])
+                        _sync_interval_ui_from_sec(sec)
+                        try:
+                            right_nb.select(perf_tab)
+                        except tk.TclError:
+                            pass
+                        start_monitor()
+                        return
+                    perf_state["pending_start_after_run"] = True
+                    perf_state["pending_monitor_cell_idx"] = mon_indices[0]
+                selected = exec_indices
+            elif cell_check_vars:
+                checked_plans = [c for c, v in cell_check_vars if v.get()]
+                if not checked_plans:
+                    self._append_debug_window_line(sess_key, "WARN", "[提示] 请至少在左侧勾选 1 个要执行的代码单元！")
+                    return
+                mon_plans = [c for c in checked_plans if bool(getattr(c, "is_monitor_cell", False))]
+                exec_plans = [c for c in checked_plans if not bool(getattr(c, "is_monitor_cell", False))]
+                if mon_plans:
+                    self._append_debug_window_line(
+                        sess_key,
+                        "INFO",
+                        f"[性能监控] 已自动跳过监控单元 {[c.cell_index for c in mon_plans]}（不送入 colab exec 阻塞内核），将改由右侧原生实时监控面板启动。",
+                    )
+                    if not exec_plans:
+                        sec = _read_monitor_interval_sec(mon_plans[0].cell_index)
+                        _sync_interval_ui_from_sec(sec)
+                        try:
+                            right_nb.select(perf_tab)
+                        except tk.TclError:
+                            pass
+                        start_monitor()
+                        return
+                    perf_state["pending_start_after_run"] = True
+                    perf_state["pending_monitor_cell_idx"] = mon_plans[0].cell_index
+                selected = [c.cell_index for c in exec_plans]
+            else:
+                selected = None
 
             resolved_bin, env, opts = self._resolve_effective_bin()
             if resolved_bin is None:
+                perf_state["pending_start_after_run"] = False
                 self._append_debug_window_line(sess_key, "ERROR", "[错误] 未找到 colab 可执行文件，请检查 CLI 配置。")
                 return
             cfg = self.build_config_from_ui()
+            if not cfg_mod._is_finite_number(cfg.auto_run_timeout) or float(cfg.auto_run_timeout) < 0:
+                perf_state["pending_start_after_run"] = False
+                self._append_debug_window_line(
+                    sess_key,
+                    "ERROR",
+                    "[错误] 无输出超时 (auto_run_timeout) 必须为 >= 0 的有效数字（0 表示不限）。",
+                )
+                return
+
             run_stop_evt.clear()
+            running_set = set(selected) if selected is not None else set()
             if entry is not None:
                 entry["running"] = True
                 entry["post_grab_auto"] = False
+                entry["running_cells"] = running_set
+
+            for idx, ctrl in cell_controls.items():
+                if ctrl.get("is_monitor"):
+                    continue
+                try:
+                    if idx in running_set:
+                        ctrl["action_btn"].configure(text="⏹ 停止", state="normal", command=_stop_current_run)
+                        ctrl["status_lbl"].configure(text="⚡ 运行中", bg="#d97706")
+                    else:
+                        ctrl["action_btn"].configure(text="▶ 运行", state="disabled")
+                except tk.TclError:
+                    pass
+
             self._active_autorun_session = sess_key
             self._set_debug_window_status(sess_key, "⚡ 内核执行中...", "#d97706")
             self._append_debug_window_line(
@@ -5981,22 +7891,37 @@ class ColabAutoApp:
                 f"══════════ [{_format_bjt_clock(self._clock())} BJT] 开始内核直接执行 (单元={selected if selected else '默认'}) ══════════",
             )
 
-            def _exec_worker() -> None:
+            interrupt_if_busy_flag = bool(auto_interrupt_busy_var.get())
+
+            def _exec_worker(interrupt_if_busy_val: bool = interrupt_if_busy_flag) -> None:
                 try:
+                    run_kwargs: dict[str, Any] = {
+                        "notebook_path": cfg.auto_run_notebook_path,
+                        "notebook_url": cfg.notebook_url or None,
+                        "timeout": cfg.auto_run_timeout,
+                        "continue_on_error": cfg.auto_run_continue_on_error,
+                        "selected_cells": selected,
+                        "clock": self._clock,
+                        "runner": self._runner,
+                        "log_callback": lambda lvl, ln: self._enqueue_event(("debug_win_log", (sess_key, lvl, ln))),
+                        "stop_event": run_stop_evt,
+                    }
+                    try:
+                        sig = inspect.signature(nb_runner.run_notebook_on_session)
+                        params = sig.parameters
+                        has_var_kw = any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                        )
+                        if "interrupt_if_busy" in params or has_var_kw:
+                            run_kwargs["interrupt_if_busy"] = interrupt_if_busy_val
+                    except (TypeError, ValueError):
+                        pass
                     res = nb_runner.run_notebook_on_session(
                         resolved_bin,
                         sess_key,
                         env,
                         opts,
-                        notebook_path=cfg.auto_run_notebook_path,
-                        notebook_url=cfg.notebook_url or None,
-                        timeout=cfg.auto_run_timeout,
-                        continue_on_error=cfg.auto_run_continue_on_error,
-                        selected_cells=selected,
-                        clock=self._clock,
-                        runner=self._runner,
-                        log_callback=lambda lvl, ln: self._enqueue_event(("debug_win_log", (sess_key, lvl, ln))),
-                        stop_event=run_stop_evt,
+                        **run_kwargs,
                     )
                 except Exception as exc:
                     res = nb_runner.NotebookRunResult(
@@ -6009,7 +7934,7 @@ class ColabAutoApp:
 
             threading.Thread(target=_exec_worker, name=f"colab-dbg-run-{sess_key}", daemon=True).start()
 
-        btn_run_direct.configure(command=_run_directly)
+        btn_run_direct.configure(command=lambda: _run_cells(None))
         btn_open_web.configure(command=_open_web_manual)
         btn_stop.configure(command=_stop_current_run)
         btn_save_only.configure(command=lambda: _save_left_params(silent_if_none=False))
@@ -6021,25 +7946,49 @@ class ColabAutoApp:
             "log_text": dbg_text,
             "public_url_var": public_url_var,
             "auto_scroll_var": auto_scroll_var,
+            "auto_interrupt_busy_var": auto_interrupt_busy_var,
             "session_url": session_url,
             "running": bool(auto_running),
             "post_grab_auto": bool(auto_running),
+            "running_cells": set(),
             "line_count": 0,
             "stop_evt": run_stop_evt,
-            "trigger_run": _run_directly,
+            "trigger_run": lambda: _run_cells(None),
+            "trigger_cell_run": _run_cells,
+            "on_run_done": _on_run_done,
+            "start_monitor": start_monitor,
+            "stop_monitor": stop_monitor,
+            "apply_perf_metrics": _apply_perf_metrics,
+            "perf_state": perf_state,
+            "right_nb": right_nb,
+            "cell_controls": cell_controls,
+            "param_bindings": param_bindings,
+            "cell_check_vars": cell_check_vars,
+            "sync_idle_controls": _sync_idle_controls,
         }
 
-        def _on_close() -> None:
+        def _cleanup_debug_window() -> None:
+            win_close_evt.set()
             run_stop_evt.set()
+            stop_monitor()
+            self._dialog_theme_updaters.pop(dbg_theme_key, None)
             self._debug_windows.pop(sess_key, None)
             if self._active_autorun_session == sess_key:
                 self._active_autorun_session = None
+
+        def _on_close() -> None:
+            _cleanup_debug_window()
             try:
                 win.destroy()
             except tk.TclError:
                 pass
 
+        def _on_destroy(event: tk.Event[Any]) -> None:
+            if event.widget is win:
+                _cleanup_debug_window()
+
         win.protocol("WM_DELETE_WINDOW", _on_close)
+        win.bind("<Destroy>", _on_destroy, add="+")
         _populate_left_panel()
 
         # 恢复该会话持久化的历史输出（重启软件后立即可见上次运行结果与公网链接）
@@ -6049,10 +7998,13 @@ class ColabAutoApp:
                 sess_key,
                 "INFO",
                 f"─── 已恢复会话 {sess_key} 的最近记录 ({len(saved_logs)} 行，更新于 {saved_st.get('updated_at') or '-'}) ───",
+                replay=True,
             )
             for item in saved_logs[-120:]:
                 if isinstance(item, (list, tuple)) and len(item) >= 2:
-                    self._append_debug_window_line(sess_key, str(item[0]), str(item[1]))
+                    self._append_debug_window_line(
+                        sess_key, str(item[0]), str(item[1]), replay=True
+                    )
 
         if auto_running:
             self._append_debug_window_line(
@@ -6063,7 +8015,7 @@ class ColabAutoApp:
             self._append_debug_window_line(
                 sess_key,
                 "INFO",
-                "[提示] 如需修改参数重新调试，可在左侧修改后点「▶ 直接运行笔记」；或点「🌐 打开笔记手动运行」进入 Colab 网页端。",
+                "[提示] 如需修改参数重新调试，可在左侧修改后点「▶ 运行勾选单元」；或点「🌐 打开笔记手动运行」进入 Colab 网页端。",
             )
         elif not start_immediately:
             if not saved_logs:
@@ -6076,8 +8028,52 @@ class ColabAutoApp:
                 self._schedule_after(120, lambda: self._trigger_remote_notebook_probe(sess_key, quiet=False))
 
         if start_immediately:
-            self._schedule_after(80, _run_directly)
+            self._schedule_after(80, lambda: _run_cells(None))
         return win
+
+    def view_selected_notebook_status_action(self) -> bool:
+        """Inspect and view the selected session's notebook execution/service status without re-running."""
+        session = self._get_selected_session()
+        if session is None:
+            self.append_log(
+                "WARN",
+                f"[{_format_bjt_clock(self._clock())} BJT] 请先在列表中选择一个活跃会话。",
+            )
+            return False
+
+        if self.show_popups:
+            existing = self._debug_windows.get(session.name)
+            if existing is not None:
+                old_win = existing.get("win")
+                try:
+                    if old_win is not None and old_win.winfo_exists():
+                        old_win.deiconify()
+                        old_win.lift()
+                        old_win.focus_force()
+                        self._trigger_remote_notebook_probe(session.name, quiet=False)
+                        return True
+                except tk.TclError:
+                    pass
+            self.open_kernel_debug_window(
+                session.name, session_obj=session, start_immediately=False
+            )
+            return True
+
+        cached = self._session_nb_states.get(session.name) or {}
+        summary_parts = [f"状态={cached.get('status_text') or '⚪ 尚未探测'}"]
+        if cached.get("preset_id"):
+            summary_parts.append(f"模板={cached['preset_id']}")
+        if cached.get("gpu"):
+            summary_parts.append(f"GPU={cached['gpu']}")
+        if cached.get("public_url"):
+            summary_parts.append("外部公网API=已就绪(未写入明文)")
+        self.append_log(
+            "INFO",
+            f"[{_format_bjt_clock(self._clock())} BJT] [只读查看] 会话 {session.name} 当前缓存："
+            + " | ".join(summary_parts),
+        )
+        self.probe_selected_notebook_state_action(quiet=False)
+        return True
 
     def run_selected_notebook_action(self) -> bool:
         """Run the configured notebook/script on the selected session via `nb_runner`."""
@@ -6091,6 +8087,15 @@ class ColabAutoApp:
 
         cfg = self.build_config_from_ui()
         mode = cfg.auto_run_mode
+        if mode in ("kernel", "both") and (
+            not cfg_mod._is_finite_number(cfg.auto_run_timeout)
+            or float(cfg.auto_run_timeout) < 0
+        ):
+            self.append_log(
+                "ERROR",
+                f"[{_format_bjt_clock(self._clock())} BJT] [AutoRun] 无输出超时 (auto_run_timeout) 必须为 >= 0 的有效数字（0 表示不限）。",
+            )
+            return False
         drive_target_url, drive_target_id = nb_runner.resolve_effective_drive_target(
             cfg.auto_run_notebook_path, cfg.notebook_url
         )
@@ -6185,9 +8190,15 @@ class ColabAutoApp:
                 ("run_notebook_result", (session.name, res, mode, autorun_url))
             )
 
-        return self._run_io_task(
+        is_kernel_task = mode in ("kernel", "both") and not is_drive_kernel_fallback
+        if is_kernel_task:
+            self._active_autorun_session = session.name
+        started = self._run_io_task(
             _task, name="colab-run-notebook", task_key="run_selected_notebook_action"
         )
+        if not started and is_kernel_task and self._active_autorun_session == session.name:
+            self._active_autorun_session = None
+        return started
 
     def stop_selected_session(self) -> None:
         """Stop/release the selected Colab session with optional server-side verification."""
@@ -8393,12 +10404,15 @@ class ColabAutoApp:
             elif kind == "usage_result":
                 ok, text = payload
                 if ok:
-                    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+                    strip_fn = getattr(grabber, "strip_colab_update_banner", None)
+                    raw_text = str(text or "")
+                    clean_text = strip_fn(raw_text) if callable(strip_fn) else raw_text
+                    lines = [ln.strip() for ln in clean_text.splitlines() if ln.strip()]
                     summary = " | ".join(lines[:3]) if lines else "无配额详情"
                     self.usage_var.set(f"账户配额: {summary}")
                     self.append_log(
                         "INFO",
-                        f"[{_format_bjt_clock(self._clock())} BJT] 账户配额信息：\n{text}",
+                        f"[{_format_bjt_clock(self._clock())} BJT] 账户配额信息：\n{clean_text}",
                     )
                 else:
                     err_msg = ssh_helper.append_remediation(text, text)
@@ -8775,14 +10789,28 @@ class ColabAutoApp:
                             )
                         cli_hist = snap.get("cli_history_lines") or []
                         if cli_hist:
-                            self._append_debug_window_line(sess_name, "INFO", f"─── 从 colab log 恢复历史输出 ({len(cli_hist)} 行) ───")
+                            self._append_debug_window_line(
+                                sess_name,
+                                "INFO",
+                                f"─── 从 colab log 恢复历史输出 ({len(cli_hist)} 行) ───",
+                                replay=True,
+                            )
                             for hl in cli_hist[-25:]:
-                                self._append_debug_window_line(sess_name, "INFO", hl)
+                                self._append_debug_window_line(
+                                    sess_name, "INFO", hl, replay=True
+                                )
                         rem_logs = snap.get("remote_logs") or []
                         if rem_logs:
-                            self._append_debug_window_line(sess_name, "INFO", f"─── 远端服务最新日志 ({len(rem_logs)} 行) ───")
+                            self._append_debug_window_line(
+                                sess_name,
+                                "INFO",
+                                f"─── 远端服务最新日志 ({len(rem_logs)} 行) ───",
+                                replay=True,
+                            )
                             for rl in rem_logs[-15:]:
-                                self._append_debug_window_line(sess_name, "INFO", rl)
+                                self._append_debug_window_line(
+                                    sess_name, "INFO", rl, replay=True
+                                )
             elif kind == "debug_win_url":
                 sess_name, resolved_u = payload
                 entry = self._debug_windows.get(sess_name)
@@ -8795,12 +10823,39 @@ class ColabAutoApp:
                 # 同步保留关键状态到主日志，关闭反向镜像以避免重复写入
                 if "[AutoRun]" in line or lvl in ("WARN", "ERROR", "SUCCESS"):
                     self.append_log(lvl, line, _mirror_debug=False)
+            elif kind == "debug_win_interrupt_done":
+                sess_name, ok_int, _msg_int = payload
+                entry = self._debug_windows.get(sess_name)
+                if entry is not None and not entry.get("running"):
+                    if ok_int:
+                        self._set_debug_window_status(
+                            sess_name, "🟢 已发中断，核对中...", "#059669"
+                        )
+                        if self._runner is subprocess.run and not self._closing:
+                            def _probe_after_interrupt(sn: str = sess_name) -> None:
+                                cur = self._debug_windows.get(sn)
+                                if (
+                                    not self._closing
+                                    and cur is not None
+                                    and not cur.get("running")
+                                ):
+                                    self._trigger_remote_notebook_probe(sn, quiet=False)
+
+                            self._schedule_after(400, _probe_after_interrupt)
+                    else:
+                        self._set_debug_window_status(
+                            sess_name, "⚠️ 中断未成功", "#d97706"
+                        )
             elif kind == "debug_win_done":
                 sess_name, res = payload
                 entry = self._debug_windows.get(sess_name)
                 if entry is not None:
-                    entry["running"] = False
-                    entry["post_grab_auto"] = False
+                    on_done = entry.get("on_run_done")
+                    if callable(on_done):
+                        on_done(res)
+                    else:
+                        entry["running"] = False
+                        entry["post_grab_auto"] = False
                 if self._active_autorun_session == sess_name:
                     self._active_autorun_session = None
                 self._flush_dirty_nb_states()
@@ -8826,33 +10881,154 @@ class ColabAutoApp:
                         f"[{_format_bjt_clock(self._clock())} BJT] 内核调试执行完成 ({sess_name})：{res.detail}",
                     )
                 else:
-                    stopped = "已收到停止信号" in (res.detail or "")
-                    st_lbl = "⏹ 已手动停止" if stopped else "❌ 执行失败"
+                    stop_evt_set = bool(
+                        entry is not None
+                        and entry.get("stop_evt") is not None
+                        and entry["stop_evt"].is_set()
+                    )
+                    detail_txt = str(getattr(res, "detail", "") or "")
+                    stopped = (
+                        "已收到停止信号" in detail_txt
+                        or "已手动停止" in detail_txt
+                        or stop_evt_set
+                    )
+                    is_kernel_busy = (not stopped) and (
+                        getattr(res, "source", "") == "kernel_busy"
+                    )
+                    if stopped:
+                        st_code, st_lbl, st_bg = "stopped", "⏹ 已手动停止", "#64748b"
+                        log_lvl, log_icon = "WARN", "⏹"
+                    elif is_kernel_busy:
+                        st_code, st_lbl, st_bg = "running", "⚠️ 内核正忙", "#d97706"
+                        log_lvl, log_icon = "WARN", "⚠️"
+                        if "忙时自动中断" not in detail_txt:
+                            hint_suffix = "（提示：可点击「⏹ 停止当前执行」发送中断，或勾选「忙时自动中断」/ 使用主界面「重启内核」后重试。）"
+                            detail_txt = f"{detail_txt}{hint_suffix}" if detail_txt else hint_suffix.strip("（）")
+                    else:
+                        st_code, st_lbl, st_bg = "error", "❌ 执行失败", "#dc2626"
+                        log_lvl, log_icon = "ERROR", "❌"
                     saved_now = nb_runner.save_session_nb_state(
                         sess_name,
-                        {"status": "stopped" if stopped else "error", "status_text": st_lbl},
+                        {"status": st_code, "status_text": st_lbl},
                         store_path=self._nb_state_store_path,
                     )
                     if saved_now:
                         self._session_nb_states[sess_name] = saved_now
                         self._refresh_notebook_status_strip()
-                    self._set_debug_window_status(
-                        sess_name,
-                        st_lbl,
-                        "#64748b" if stopped else "#dc2626",
-                    )
+                    self._set_debug_window_status(sess_name, st_lbl, st_bg)
                     self._append_debug_window_line(
                         sess_name,
-                        "WARN" if stopped else "ERROR",
-                        f"[{_format_bjt_clock(self._clock())} BJT] {'⏹' if stopped else '❌'} {res.detail}",
+                        log_lvl,
+                        f"[{_format_bjt_clock(self._clock())} BJT] {log_icon} {detail_txt}",
                     )
                     self.append_log(
-                        "WARN" if stopped else "ERROR",
-                        f"[{_format_bjt_clock(self._clock())} BJT] 内核调试执行未完成 ({sess_name})：{res.detail}",
+                        log_lvl,
+                        f"[{_format_bjt_clock(self._clock())} BJT] {'内核检测到远端正忙' if is_kernel_busy else '内核调试执行未完成'} ({sess_name})：{detail_txt}",
+                    )
+            elif kind == "debug_win_perf":
+                sess_name, metrics = payload
+                if not isinstance(metrics, Mapping):
+                    continue
+                entry = self._debug_windows.get(sess_name)
+                if entry is not None:
+                    apply_fn = entry.get("apply_perf_metrics")
+                    if callable(apply_fn):
+                        apply_fn(metrics)
+                raw_pub = str(metrics.get("public_url") or "").strip()
+                raw_oai = str(metrics.get("openai_url") or "").strip()
+                effective_url = ""
+                if raw_pub or raw_oai:
+                    effective_url = raw_oai or (
+                        raw_pub if raw_pub.endswith("/v1") else f"{raw_pub.rstrip('/')}/v1"
+                    )
+                    if entry is not None and effective_url:
+                        url_v = entry.get("public_url_var")
+                        if url_v is not None:
+                            try:
+                                url_v.set(effective_url)
+                            except tk.TclError:
+                                pass
+                if (metrics.get("ok") and not metrics.get("busy_skipped")) or effective_url:
+                    prev_st = self._session_nb_states.get(sess_name) or {}
+                    patch: dict[str, Any] = {}
+                    if effective_url:
+                        patch["public_url"] = effective_url
+                        patch["openai_url"] = effective_url
+                    k_state_raw = str(metrics.get("kernel_state") or "").strip().upper()
+                    eng_state = str(metrics.get("engine_state") or "").strip().lower()
+                    if metrics.get("service_online"):
+                        patch["status"] = "ready"
+                        patch["status_text"] = (
+                            "⚡ 正在推理" if eng_state == "inferring" else "🟢 服务在线"
+                        )
+                    elif prev_st.get("status"):
+                        prev_status = str(prev_st.get("status") or "")
+                        prev_status_txt = str(prev_st.get("status_text") or "")
+                        if k_state_raw == "BUSY":
+                            patch["status"] = "running"
+                            patch["status_text"] = "⚡ 远端内核执行中 (BUSY)"
+                        elif (
+                            metrics.get("service")
+                            or prev_st.get("service")
+                            or prev_st.get("public_url")
+                            or prev_status_txt in ("🟢 服务在线", "⚡ 正在推理")
+                            or prev_status_txt.endswith("在线就绪")
+                        ):
+                            patch["status"] = "idle"
+                            patch["status_text"] = "🔴 引擎离线/未部署"
+                        elif prev_status == "running" and not (entry and entry.get("running")):
+                            patch["status"] = "idle"
+                            patch["status_text"] = "🟢 内核空闲"
+                    prof = metrics.get("profile")
+                    if isinstance(prof, Mapping):
+                        if prof.get("preset_id"):
+                            patch["preset_id"] = str(prof["preset_id"])
+                        if prof.get("drafting"):
+                            patch["drafting"] = str(prof["drafting"])
+                    if metrics.get("model_id"):
+                        patch["model_id"] = str(metrics.get("model_id"))
+                    if metrics.get("service"):
+                        patch["service"] = str(metrics.get("service"))
+                    gpu_info = metrics.get("gpu")
+                    if isinstance(gpu_info, Mapping) and gpu_info.get("name"):
+                        gpu_nm = str(gpu_info["name"])
+                        mem_tot = _safe_float(gpu_info.get("mem_total_gb"), 0.0)
+                        patch["gpu"] = f"{gpu_nm} ({mem_tot:.0f}GB)" if mem_tot > 0 else gpu_nm
+                    if patch and any(prev_st.get(k) != v for k, v in patch.items()):
+                        saved_now = nb_runner.save_session_nb_state(
+                            sess_name,
+                            patch,
+                            store_path=self._nb_state_store_path,
+                        )
+                        if saved_now:
+                            self._session_nb_states[sess_name] = saved_now
+                            self._refresh_notebook_status_strip()
+                k_state = str(metrics.get("kernel_state") or "").strip().upper()
+                if k_state in ("NOT_FOUND", "AUTH_ERROR") and entry is not None:
+                    stop_mon = entry.get("stop_monitor")
+                    if callable(stop_mon):
+                        stop_mon()
+                    self._append_debug_window_line(
+                        sess_name,
+                        "WARN",
+                        f"[性能监控] 远端会话状态为 {k_state}，已自动停止轮询。",
                     )
             elif kind == "run_notebook_result":
                 sess_name, res, mode, autorun_url = payload
+                if self._active_autorun_session == sess_name:
+                    self._active_autorun_session = None
+                self._flush_dirty_nb_states()
                 if res.ok:
+                    cur_pub = (self._session_nb_states.get(sess_name) or {}).get("public_url") or ""
+                    st_lbl = "🟢 服务在线" if cur_pub else "✅ 执行完成"
+                    saved_now = nb_runner.save_session_nb_state(
+                        sess_name,
+                        {"status": "ready", "status_text": st_lbl},
+                        store_path=self._nb_state_store_path,
+                    )
+                    if saved_now:
+                        self._session_nb_states[sess_name] = saved_now
+                        self._refresh_notebook_status_strip()
                     cells_suffix = f" [{res.cells_hint}]" if getattr(res, "cells_hint", "") else ""
                     self.append_log(
                         "SUCCESS",
@@ -8865,6 +11041,19 @@ class ColabAutoApp:
                                 f"[{_format_bjt_clock(self._clock())} BJT] [双重模式] 已同步复制 #colab_auto_run=1 网页链接，可搭配油猴脚本使用：{autorun_url}",
                             )
                 else:
+                    stopped = (
+                        "已收到停止信号" in (res.detail or "")
+                        or "已手动停止" in (res.detail or "")
+                    )
+                    st_lbl = "⏹ 已手动停止" if stopped else "❌ 执行失败"
+                    saved_now = nb_runner.save_session_nb_state(
+                        sess_name,
+                        {"status": "stopped" if stopped else "error", "status_text": st_lbl},
+                        store_path=self._nb_state_store_path,
+                    )
+                    if saved_now:
+                        self._session_nb_states[sess_name] = saved_now
+                        self._refresh_notebook_status_strip()
                     detail_msg = ssh_helper.append_remediation(
                         res.detail, res.detail, context="run_notebook"
                     )
@@ -8891,6 +11080,9 @@ class ColabAutoApp:
                     if entry.get("post_grab_auto"):
                         entry["running"] = False
                         entry["post_grab_auto"] = False
+                        sync_fn = entry.get("sync_idle_controls")
+                        if callable(sync_fn):
+                            sync_fn()
                 self._flush_dirty_nb_states()
                 try:
                     self.start_stop_btn.configure(
@@ -9033,6 +11225,26 @@ class ColabAutoApp:
             stop_evt = entry.get("stop_evt")
             if stop_evt is not None:
                 stop_evt.set()
+            stop_mon = entry.get("stop_monitor")
+            if callable(stop_mon):
+                try:
+                    stop_mon()
+                except tk.TclError:
+                    pass
+            else:
+                perf_st = entry.get("perf_state")
+                if isinstance(perf_st, dict):
+                    m_evt = perf_st.get("stop_evt")
+                    if m_evt is not None:
+                        m_evt.set()
+                    m_aid = perf_st.get("after_id")
+                    if m_aid is not None:
+                        try:
+                            self.root.after_cancel(m_aid)
+                        except tk.TclError:
+                            pass
+                        self._after_ids.discard(m_aid)
+                        perf_st["after_id"] = None
         self._active_autorun_session = None
         self._flush_dirty_nb_states()
         self._drain_clipboard_waiters()

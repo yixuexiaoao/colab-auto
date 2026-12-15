@@ -22,7 +22,7 @@ import threading
 import time
 from typing import Any, Callable, Mapping
 import urllib.error
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 import urllib.request
 
 import colab_gpu_grabber as grabber
@@ -1409,8 +1409,8 @@ def probe_session_health(
         )
 
     returncode = proc.returncode
-    stdout = _tail_text(proc.stdout)
-    stderr = _tail_text(proc.stderr)
+    stdout = grabber.strip_colab_update_banner(_tail_text(proc.stdout))
+    stderr = grabber.strip_colab_update_banner(_tail_text(proc.stderr))
     proc = None
     combined = f"{stdout}\n{stderr}"
     summary = grabber._summarize_output(stdout, stderr)
@@ -1632,8 +1632,8 @@ def probe_session_health(
             raw_ssh_stdout = ssh_proc.stdout or ""
             ssh_rc = ssh_proc.returncode
             ssh_ok = ssh_rc == 0 and "COLAB_AUTO_PROBE_OK" in raw_ssh_stdout
-            ssh_stdout = _tail_text(raw_ssh_stdout)
-            ssh_stderr = _tail_text(ssh_proc.stderr)
+            ssh_stdout = grabber.strip_colab_update_banner(_tail_text(raw_ssh_stdout))
+            ssh_stderr = grabber.strip_colab_update_banner(_tail_text(ssh_proc.stderr))
             raw_ssh_stdout = ""
             ssh_proc = None
             ssh_combined = f"{ssh_stdout}\n{ssh_stderr}"
@@ -1800,8 +1800,8 @@ def probe_session_health(
     raw_exec_stdout = exec_proc.stdout or ""
     exec_rc = exec_proc.returncode
     exec_ok = exec_rc == 0 and "COLAB_AUTO_PROBE_OK" in raw_exec_stdout
-    exec_stdout = _tail_text(raw_exec_stdout)
-    exec_stderr = _tail_text(exec_proc.stderr)
+    exec_stdout = grabber.strip_colab_update_banner(_tail_text(raw_exec_stdout))
+    exec_stderr = grabber.strip_colab_update_banner(_tail_text(exec_proc.stderr))
     raw_exec_stdout = ""
     exec_proc = None
     exec_combined = f"{exec_stdout}\n{exec_stderr}"
@@ -1904,8 +1904,8 @@ def restart_session_kernel(
         )
 
     returncode = proc.returncode
-    stdout = _tail_text(proc.stdout)
-    stderr = _tail_text(proc.stderr)
+    stdout = grabber.strip_colab_update_banner(_tail_text(proc.stdout))
+    stderr = grabber.strip_colab_update_banner(_tail_text(proc.stderr))
     proc = None
     summary = grabber._summarize_output(stdout, stderr)
     if returncode == 0:
@@ -1915,6 +1915,155 @@ def restart_session_kernel(
         f"{stdout}\n{stderr}",
         context="restart_kernel",
     )
+
+
+def interrupt_session_kernel(
+    session_name: str,
+    global_opts: grabber.GlobalCliOptions | None = None,
+    *,
+    timeout: float = 10.0,
+    urlopen_fn: Callable[..., Any] | None = None,
+) -> tuple[bool, str]:
+    """Send SIGINT to the remote Jupyter kernel via runtime proxy `/api/kernels/{id}/interrupt`."""
+    target = session_name.strip() if isinstance(session_name, str) else ""
+    if not target or target == "?":
+        return False, "会话名无效，无法发送远端中断信号"
+
+    cli_cfg = getattr(global_opts, "config", None) if global_opts is not None else None
+    info = _read_local_session_proxy_info(target, cli_cfg)
+    if info is None:
+        return False, "未找到本地会话代理信息，无法发送远端中断信号"
+
+    proxy_url, proxy_token, cached_kid = info
+    base = proxy_url.strip().rstrip("/")
+    if not base or not proxy_token:
+        return False, "未找到本地会话代理信息，无法发送远端中断信号"
+
+    eff_timeout = max(1.0, float(timeout))
+    req_open = urllib.request.urlopen if urlopen_fn is None else urlopen_fn
+    headers = {
+        "X-Colab-Runtime-Proxy-Token": proxy_token,
+        "X-Colab-Client-Agent": "colab-cli",
+        "Accept": "application/json",
+    }
+
+    def _close_http_error(exc: urllib.error.HTTPError) -> None:
+        close_fn = getattr(exc, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
+    def _discover_kernel_id() -> tuple[str | None, str | None]:
+        list_req = urllib.request.Request(
+            f"{base}/api/kernels",
+            headers=headers,
+            method="GET",
+        )
+        try:
+            with req_open(list_req, timeout=eff_timeout) as resp:
+                raw = resp.read()
+                text = (
+                    raw.decode("utf-8", errors="replace")
+                    if isinstance(raw, (bytes, bytearray))
+                    else str(raw)
+                )
+        except urllib.error.HTTPError as exc:
+            code = int(getattr(exc, "code", 0) or 0)
+            _close_http_error(exc)
+            if code in (401, 403):
+                return None, "远端代理认证失效 (HTTP 401/403)"
+            if code == 404:
+                return None, "远端内核或运行时不存在 (HTTP 404)"
+            detail = _redact_proxy_token(str(exc), proxy_token)
+            return None, f"查询远端内核列表失败 (HTTP {code or '?'}): {detail}"
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            return None, f"查询远端内核列表异常: {_redact_proxy_token(str(exc), proxy_token)}"
+
+        clean_text = _strip_json_xssi_prefix(text)
+        try:
+            kernels = json.loads(clean_text) if clean_text.strip() else []
+        except (ValueError, json.JSONDecodeError) as exc:
+            return None, f"解析远端内核列表失败: {_redact_proxy_token(str(exc), proxy_token)}"
+
+        if not isinstance(kernels, list):
+            return None, "远端未发现运行中的内核实例"
+
+        first_id: str | None = None
+        for item in kernels:
+            if not isinstance(item, Mapping):
+                continue
+            item_id = str(item.get("id") or "").strip()
+            if not item_id:
+                continue
+            if first_id is None:
+                first_id = item_id
+            state = str(item.get("execution_state") or "").strip().lower()
+            if state in ("busy", "starting"):
+                return item_id, None
+
+        if first_id is not None:
+            return first_id, None
+        return None, "远端未发现运行中的内核实例"
+
+    kid = cached_kid.strip() if isinstance(cached_kid, str) and cached_kid.strip() else None
+    used_cached_id = kid is not None
+    if not kid:
+        kid, disc_err = _discover_kernel_id()
+        if not kid:
+            return False, disc_err or "远端未发现运行中的内核实例"
+
+    for _attempt in range(2):
+        int_req = urllib.request.Request(
+            f"{base}/api/kernels/{quote(kid, safe='')}/interrupt",
+            data=b"",
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with req_open(int_req, timeout=eff_timeout) as resp:
+                status = getattr(resp, "status", None)
+                if status is None and hasattr(resp, "getcode"):
+                    status = resp.getcode()
+                if status is None or (200 <= int(status) < 300):
+                    return True, f"已向会话 {target} 远端内核发送中断信号 (SIGINT)"
+                status_int = int(status)
+                if status_int in (401, 403):
+                    return False, "远端代理认证失效 (HTTP 401/403)"
+                if status_int == 404:
+                    if used_cached_id:
+                        used_cached_id = False
+                        kid, disc_err = _discover_kernel_id()
+                        if not kid:
+                            if disc_err == "远端未发现运行中的内核实例":
+                                return False, "远端内核或运行时不存在 (HTTP 404)"
+                            return False, disc_err or "远端内核或运行时不存在 (HTTP 404)"
+                        continue
+                    return False, "远端内核或运行时不存在 (HTTP 404)"
+                return False, f"发送远端中断信号失败 (HTTP {status_int})"
+        except urllib.error.HTTPError as exc:
+            code = int(getattr(exc, "code", 0) or 0)
+            _close_http_error(exc)
+            if code in (401, 403):
+                return False, "远端代理认证失效 (HTTP 401/403)"
+            if code == 404:
+                if used_cached_id:
+                    used_cached_id = False
+                    kid, disc_err = _discover_kernel_id()
+                    if not kid:
+                        if disc_err == "远端未发现运行中的内核实例":
+                            return False, "远端内核或运行时不存在 (HTTP 404)"
+                        return False, disc_err or "远端内核或运行时不存在 (HTTP 404)"
+                    continue
+                return False, "远端内核或运行时不存在 (HTTP 404)"
+            detail = _redact_proxy_token(str(exc), proxy_token)
+            return False, f"发送远端中断信号失败 (HTTP {code or '?'}): {detail}"
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            detail = _redact_proxy_token(str(exc), proxy_token)
+            return False, f"发送远端中断信号失败: {detail}"
+
+    return False, "远端内核或运行时不存在 (HTTP 404)"
 
 
 def create_cpu_session(
@@ -1969,8 +2118,8 @@ def create_cpu_session(
     match = grabber.CREATING_SESSION_RE.search(raw_stdout)
     parsed_name = match.group(1) if match else clean_name
     returncode = proc.returncode
-    stdout = _tail_text(raw_stdout)
-    stderr = _tail_text(proc.stderr)
+    stdout = grabber.strip_colab_update_banner(_tail_text(raw_stdout))
+    stderr = grabber.strip_colab_update_banner(_tail_text(proc.stderr))
     raw_stdout = ""
     proc = None
     summary = grabber._summarize_output(stdout, stderr)
@@ -3145,8 +3294,8 @@ def list_remote_files(
         return False, [], "列出远端文件已取消"
 
     returncode = proc.returncode
-    stdout = _tail_text(proc.stdout)
-    stderr = _tail_text(proc.stderr)
+    stdout = grabber.strip_colab_update_banner(_tail_text(proc.stdout))
+    stderr = grabber.strip_colab_update_banner(_tail_text(proc.stderr))
     proc = None
     combined = f"{stdout}\n{stderr}"
     summary = grabber._summarize_output(stdout, stderr)
@@ -3252,8 +3401,8 @@ def upload_remote_file(
         return False, "上传远端文件已取消"
 
     returncode = proc.returncode
-    stdout = _tail_text(proc.stdout)
-    stderr = _tail_text(proc.stderr)
+    stdout = grabber.strip_colab_update_banner(_tail_text(proc.stdout))
+    stderr = grabber.strip_colab_update_banner(_tail_text(proc.stderr))
     proc = None
     combined = f"{stdout}\n{stderr}"
     summary = grabber._summarize_output(stdout, stderr)
@@ -3325,8 +3474,8 @@ def download_remote_file(
         return False, "下载远端文件已取消"
 
     returncode = proc.returncode
-    stdout = _tail_text(proc.stdout)
-    stderr = _tail_text(proc.stderr)
+    stdout = grabber.strip_colab_update_banner(_tail_text(proc.stdout))
+    stderr = grabber.strip_colab_update_banner(_tail_text(proc.stderr))
     proc = None
     combined = f"{stdout}\n{stderr}"
     summary = grabber._summarize_output(stdout, stderr)
@@ -3390,8 +3539,8 @@ def remove_remote_file(
         return False, "删除远端文件已取消"
 
     returncode = proc.returncode
-    stdout = _tail_text(proc.stdout)
-    stderr = _tail_text(proc.stderr)
+    stdout = grabber.strip_colab_update_banner(_tail_text(proc.stdout))
+    stderr = grabber.strip_colab_update_banner(_tail_text(proc.stderr))
     proc = None
     combined = f"{stdout}\n{stderr}"
     summary = grabber._summarize_output(stdout, stderr)
@@ -3470,8 +3619,8 @@ def export_session_log(
         return False, "导出会话历史已取消"
 
     returncode = proc.returncode
-    stdout = _tail_text(proc.stdout)
-    stderr = _tail_text(proc.stderr)
+    stdout = grabber.strip_colab_update_banner(_tail_text(proc.stdout))
+    stderr = grabber.strip_colab_update_banner(_tail_text(proc.stderr))
     proc = None
     combined = f"{stdout}\n{stderr}"
     lowered = combined.lower()
@@ -3498,4 +3647,33 @@ def export_session_log(
             False,
             "当前会话暂无 colab exec 执行历史记录（网页直接运行不写入 CLI 历史）",
         )
+    if dest.is_file() and dest.suffix.lower() in (".txt", ".md"):
+        try:
+            raw_exported = dest.read_text(encoding="utf-8", errors="replace")
+            stripped_exported = raw_exported.lstrip()
+            is_json_text = False
+            if stripped_exported.startswith(("{", "[")):
+                first_line = next(
+                    (ln.strip() for ln in stripped_exported.splitlines() if ln.strip()), ""
+                )
+                for candidate in (stripped_exported, first_line):
+                    if not candidate:
+                        continue
+                    try:
+                        json.loads(candidate)
+                        is_json_text = True
+                        break
+                    except (ValueError, json.JSONDecodeError):
+                        pass
+            if not is_json_text:
+                cleaned_exported = grabber.strip_colab_update_banner(raw_exported)
+                if cleaned_exported != raw_exported:
+                    final_exported = (
+                        f"{cleaned_exported}\n"
+                        if cleaned_exported and raw_exported.endswith("\n")
+                        else cleaned_exported
+                    )
+                    dest.write_text(final_exported, encoding="utf-8")
+        except OSError:
+            pass
     return True, f"已导出会话 {target} 历史记录 -> {dest}"

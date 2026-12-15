@@ -13,7 +13,7 @@
 - **原生笔记本会话绑定（打开即接入）**：根据 Google Drive / Colab / GitHub / Gist / `empty.ipynb` 链接计算前端一致的 `nbh` 哈希并在运行时 proxy 预注册 `/api/sessions`，解决打开浏览器后显示「未知笔记本 / 代码执行程序已断开连接」且无法切换到已抢机器的问题。
 - **防风控节流守护 (`GrabPacer`)**：内置三档节奏预设（`稳健防风控(推荐)` / `均衡模式` / `标准快速`），提供型号间随机抖动、429/CAPTCHA/412 错误分类、单型号冷却、自适应指数退避与滚动 1 小时请求上限控制。
 - **抢卡后自动运行笔记（双方案互补）**：
-  - **`kernel` 模式（免插件）**：通过 `colab exec` 内核通道运行 VM 路径（`/content/...`、`/drive/...`）、本地 `.ipynb`/`.py`、公开 **GitHub** 仓库或 **GitHub Gist** 笔记本；支持单元跳过标记（`metadata.tags` 含 `skip-autorun` 或代码含 `# colab-auto: skip`，绝不修改本地源文件）与 **单单元报错继续执行 (`--auto-run-continue-on-error`)**，并针对 `/content/drive/` 提供 10 秒挂载刷盘等待及瞬态连接异常 1 次自动重试；针对私有 Google Drive 链接（路径留空时），抢卡及手动点击「运行笔记」均会自动附加 `#colab_auto_run=1` 交由浏览器油猴脚本接力。
+  - **`kernel` 模式（免插件）**：通过 `colab exec` 内核通道运行 VM 路径（`/content/...`、`/drive/...`）、本地 `.ipynb`/`.py`、公开 **GitHub** 仓库或 **GitHub Gist** 笔记本；支持单元跳过标记（`metadata.tags` 含 `skip-autorun` 或代码含 `# colab-auto: skip`，绝不修改本地源文件）、指定单元范围（`--auto-run-cells`）、**单单元报错继续执行 (`--auto-run-continue-on-error`)** 以及执行前 `BUSY`/`NOT_FOUND`/`AUTH_ERROR` 运行时代理秒级预检（可选「忙时自动中断」发送 SIGINT 恢复后继续执行），并针对 `/content/drive/` 提供 10 秒挂载刷盘等待及瞬态连接异常 1 次自动重试；针对私有 Google Drive 链接（路径留空时），仅在**抢卡成功自动运行**流程（开启打开浏览器）中自动附加 `#colab_auto_run=1` 交由浏览器油猴脚本接力；手动选中已有会话点击「查看笔记运行情况」「🌐 网页打开」或「复制链接」仅查看或接入运行环境，不会重复运行或附加 `#colab_auto_run=1`。
   - **`browser_script` 模式（网页 UI 全部运行）**：搭配仓库内置的 [`colab_autorun.user.js`](colab_autorun.user.js)（**v1.3.0**），支持 O(1) 短路穿透 Shadow DOM 等待就绪并触发 `Ctrl+F9 / Cmd+F9` 全部运行，内置 **防重复运行保护**、**自动确认「不受信任笔记本 / Run anyway / 仍然运行」弹窗**（严格跳过 CAPTCHA 与无 GPU 警告）、12 秒触发核验与单次自动升级回退、右下角非阻塞状态浮层以及温和浏览器端防断连保活。
   - **`both` 模式**：先内核执行并同步附带网页自动运行锚点。
 - **非侵入式运维监控、开发工作区联动与真关机**：
@@ -25,15 +25,16 @@
 
 ---
 
-## 最新更新说明（v2.0.0）
+## 最新更新说明（v2.1.1）
 
-详细版本记录请参阅 [`CHANGELOG.md`](CHANGELOG.md)，本次核心新增与优化如下：
+详细版本记录请参阅 [`CHANGELOG.md`](CHANGELOG.md)，v2.0.2 ~ v2.1.1 核心增强与优化如下：
 
-- **双栏内核状态与调试控制台**：右侧活跃会话选中栏内置笔记状态徽章与 `📋 笔记控制台`、`🔄 查状态`、`📋 复制 API`；双栏调试窗支持左侧可视化修改本地 `.ipynb` `# @param` 参数与按单元勾选调试，右侧实时流式显示内核输出并自动捕获 `trycloudflare.com` / `ngrok` / `gradio.live` 外部公网 API。
-- **`.ipynb` 参数配置 & 容错执行**：Tab ①「参数...」按钮与调试窗均支持无损类型写回 `# @param` 表单（保留 `{type:"raw"}` 等数值字面量）；支持单元跳过（`# colab-auto: skip` / `skip-autorun`）、`--auto-run-continue-on-error` 与基于实时输出的 `idle_timeout` 空闲超时控制。
-- **探活提速与防风控增强**：`probe_session_health` 在 Token 有效期内优先直连运行时代理快路径；`query_gpu_telemetry` 连续 SSH 失败进入 180 秒冷却并复用代理结果；`classify_assign_error` 优先识别 `HTTP 403` 响应体中的限流/CAPTCHA 信号，`TIMEOUT_ERROR_PATTERNS` 增补 `504` 超时云端对账。
-- **零阻断弹窗 & 紧凑界面**：全链路报错/警告统一归档到实时日志与调试窗（0 弹窗干扰）；日志采用 1 秒防抖落盘与 5,000 行上限控制；右栏按键紧凑对齐适配 `940x650` 窗口。
-- **油猴脚本 v1.3.0**：新增运行中防重复触发保护、非敏感确认弹窗自动确认、12 秒触发核验回退、右下角状态浮层与温和保活。
+- **目标笔记本清空 / 删除单条与持久化**：Tab ①「清空」现同步清理当前 URL 与常用下拉历史并立即原子持久化；新增「删此条」仅移除单条常用记录，笔记路径亦支持一键「清空」；「加入常用」启用严格 HTTP(S) 校验并即时落盘。
+- **抢卡自动运行单元范围（`--auto-run-cells`）与只读查看区分**：新增 `auto_run_cell_scope`（全部单元 / 仅运行指定单元）与非阻断「选择...」单元勾选弹窗；右栏「连接与运行」将原运行入口改为 **`查看笔记运行情况`**、「复制直连链接」改为 **`复制链接`**，明确区分「抢卡成功后自动运行笔记」与「手动选中已有会话仅查看/接入运行环境，不会重复运行或附加 `#colab_auto_run=1`」。
+- **笔记控制台单单元独立启停、可折叠参数与 SIGINT 真中断**：调试控制台左栏为每个代码单元渲染独立卡片、状态徽章与 `▶ 运行` / `⏹ 停止`（或监控卡片 `▶ 启动监控` / `⏹ 停止监控`）按钮，单单元运行期间互斥禁用其余普通单元；支持 `interrupt_session_kernel` 向远端 `/api/kernels/{id}/interrupt` 发送 SIGINT 真中断而不释放 GPU 会话，并修复空闲态点击「⏹ 停止当前执行」卡在停止提示与历史回放覆写实时状态的问题。
+- **原生「📊 实时性能监控面板」**：调试控制台右栏升级为「📟 实时内核输出」与「📊 实时性能监控面板」双标签页，通过优先 SSH（内核 `BUSY` 时亦可采集）与代理探活 + `colab exec` 双通道采集 KPI、显存/RAM 动态进度条与最近 40 次采样趋势图（普通非 Strata 笔记开启监控亦同步刷新主界面会话状态条），捕获的公网隧道地址仅更新顶栏与缓存而不写入主日志。
+- **`BUSY` 秒级预检 / 「忙时自动中断」与 `colab-cli` 更新横幅过滤**：`colab exec` 执行前通过运行时代理快检 `BUSY`/`NOT_FOUND`/`AUTH_ERROR` 立即拦截；调试控制台新增 **「忙时自动中断」** 开关及 `⚠️ 内核正忙` 状态反馈；新增全局 `strip_colab_update_banner` / `is_colab_update_banner_line` 过滤 `google-colab-cli` 版本更新横幅，保障「查配额」摘要、报错/超时尾行及导出日志清晰完整。
+- **既有基础能力（v2.0.0）**：双栏 `# @param` 参数编辑与无损写回（保留 `{type:"raw"}` 等字面量）、单元跳过、`--auto-run-continue-on-error`、Proxy 快路径与 SSH 冷却、零阻断弹窗日志排错、油猴脚本 v1.3.0 与自动脱敏导出。
 
 ---
 
@@ -83,9 +84,9 @@ cd colab-auto
 
 1. **页签 ①「抢卡与目标」**：
    - 在 **① 加速器勾选与优先级排序** 中勾选所需 GPU/TPU（如 `L4`、`A100`、`G4`、`T4`、`H100`、`V5E1`、`V6E1`）并调整先后顺序。
-   - 在 **② 目标笔记本与自动运行** 中填入你的目标笔记本直连 URL，保持勾选 **「抢卡时绑定目标笔记本会话（推荐）」**。若需打开后自动运行：
-     - 本地 `.ipynb`/`.py`、公开 GitHub / Gist 链接或 VM 内 `/content/drive/...` 路径：选择 **「内核直接执行」** 即可免插件执行；若使用本地 `.ipynb`，可点击路径右侧 **「参数...」** 可视化修改 `# @param` 表单参数，按需设置 **「无输出超时(秒)」**（有实时进度自动续期，`0` 表示不限）、勾选 **「单单元报错时继续运行后续单元」** 与 **「抢卡成功/内核执行时弹出独立调试展示窗口（推荐）」**，也可在代码单元添加 `# colab-auto: skip` / `skip-autorun` 标签跳过指定单元。
-     - 私有 Google Drive 笔记本且路径留空：建议运行方式选择 **「浏览器油猴脚本」**，并在浏览器安装导入 [`colab_autorun.user.js`](colab_autorun.user.js) **v1.3.0**（面板提供一键复制/导出）；即使保持「内核直接执行」且路径留空，打开浏览器或手动点击右侧「▶ 运行笔记」时也会自动附加 `#colab_auto_run=1` 并在浏览器打开。
+   - 在 **② 目标笔记本与自动运行** 中填入你的目标笔记本直连 URL（支持 **「加入常用」「删此条」「清空」**，其中「清空」会同步清空当前地址与下拉历史并立即持久化），保持勾选 **「抢卡时绑定目标笔记本会话（推荐）」**。若需抢卡成功后自动运行：
+     - 本地 `.ipynb`/`.py`、公开 GitHub / Gist 链接或 VM 内 `/content/drive/...` 路径：选择 **「内核直接执行」** 即可免插件执行；可在 **「自动运行单元」** 中选择「默认全部单元（跳过标记单元）」或「仅运行指定单元」，并通过输入框或 **「选择...」** 弹窗勾选指定编号（对应 CLI `--auto-run-cells`）；若使用本地 `.ipynb`，可点击路径右侧 **「参数...」** 可视化修改 `# @param` 表单参数（底部支持 **「保存并打开控制台」**），按需设置 **「无输出超时(秒)」**（有实时进度自动续期，`0` 表示不限）、勾选 **「单单元报错时继续运行后续单元」** 与 **「抢卡成功/内核执行时弹出独立调试展示窗口（推荐）」**，也可在代码单元添加 `# colab-auto: skip` / `skip-autorun` 标签跳过指定单元。
+     - 私有 Google Drive 笔记本且路径留空：建议运行方式选择 **「浏览器油猴脚本」**，并在浏览器安装导入 [`colab_autorun.user.js`](colab_autorun.user.js) **v1.3.0**（面板提供一键复制/导出）；即使保持「内核直接执行」且路径留空，**抢卡成功自动运行**并打开浏览器时也会自动附加 `#colab_auto_run=1` 交由油猴脚本接力。而**手动选中已有会话**点击右侧「查看笔记运行情况」「🌐 网页打开」或「复制链接」时，仅用于查看或接入运行环境，不会重复触发全本运行或附加 `#colab_auto_run=1`。
    - 在 **③ 防风控节流与时段轮询** 中选择节奏预设（建议 **「稳健防风控(推荐)」**）与运行时间窗口（UTC+8）。
 2. **页签 ②「通知与自动化」**：
    - 勾选抢到后的动作（自动打开浏览器、桌面通知、提示音、语音播报），按需开启 Webhook（支持飞书、钉钉、企业微信、Discord、ntfy、Bark、Telegram）并可点击 **「测试通知」** 验通。
@@ -97,9 +98,9 @@ cd colab-auto
    - 可将当前整套设置 **「另存为新名称...」** 到 `profiles/`（支持多个账号/机型独立方案切换），也可切换浅色/深色主题、窗口置顶及日志字号。
 5. **右侧「活跃会话与控制」面板**：
    - 顶部工具栏：**`刷新`**、**`查配额`**、**`新建 CPU`**、**`OAuth 登录`**、**`SSH 密钥`**（一键生成与现有 `id_rsa` 共存的 Ed25519 公钥）。
-   - **选中会话与实时笔记状态条**：刷新或抢卡成功后仅 1 个会话时会自动选中（多人多卡亦可手动点选，刷新列表保留选中行）。选中栏右侧显示实时笔记状态徽章，下方集成 **`📋 笔记控制台`**（打开双栏调试窗：左侧修改 `# @param` 参数与按单元勾选调试，右侧实时查看内核日志与自动捕获的外部公网 API；支持 `▶ 直接运行笔记` 与 `🌐 打开笔记手动运行`）、**`🔄 查状态`** 与 **`📋 复制 API`**。
+   - **选中会话与实时笔记状态条**：刷新或抢卡成功后仅 1 个会话时会自动选中（多人多卡亦可手动点选，刷新列表保留选中行）。选中栏右侧显示实时笔记状态徽章，下方集成 **`📋 笔记控制台`**（打开双栏调试窗：左侧提供可折叠 `# @param` 参数卡片与单单元独立 `▶ 运行` / `⏹ 停止` / `▶ 启动监控` 按钮，支持 **`▶ 运行勾选单元`**、**`🌐 打开笔记手动运行`**、**`⏹ 停止当前执行`** 发送 SIGINT 真中断及 **「忙时自动中断」** 开关；右侧集成 **「📟 实时内核输出」** 与 **「📊 实时性能监控面板」**，自动捕获外部公网 API）、**`🔄 查状态`** 与 **`📋 复制 API`**。
    - 会话列表与三行操作栏：
-     - **连接与运行**：**`🌐 网页打开`**、**`▶ 运行笔记`**、**`复制直连链接`**、**`SSH 终端`**（自动应用 403 WebSocket 补丁）、**`释放会话`**。
+     - **连接与运行**：**`🌐 网页打开`**（只读接入，不附加 `#colab_auto_run=1`）、**`查看笔记运行情况`**（打开调试控制台查看状态与远端输出，不重复触发运行）、**`复制链接`**（复制直连地址，不附加 `#colab_auto_run=1`）、**`SSH 终端`**（自动应用 403 WebSocket 补丁）、**`释放会话`**。
      - **运维与监护**：**`健康探针`**、**`GPU 遥测`**、**`保活心跳`**、**`防空烧`**、**`重启内核`**；底部监护状态栏同时显示当前会话**已运行时长与参考 CU 消耗估算**。
      - **工作区与开发**：**`文件传输`**（非模态远程文件管理器：目录浏览 `/content`、上传、下载与二次确认删除）、**`VS Code SSH`**（自定义端口转发如 `6006, 8888`、预览/复制配置、幂等写入 `~/.ssh/config` 并一键拉起 VS Code Remote-SSH）、**`导出历史`**（将 `colab exec` 执行记录导出为 `.ipynb` / `.md` / `.txt` / `.jsonl`）。
    - 底部日志区支持按 **`全部 / 仅告警与错误 / 仅成功`** 过滤与导出日志文件（**导出文件默认自动脱敏**临时隧道地址、Drive 笔记本 ID、本机用户路径与 Token；「📋 复制 API」「🌐 访问检测」仅写入剪贴板/浏览器而不在日志中留下明文公网 URL）；所有报错与告警均写入日志区与调试窗（不弹阻断式错误框）。
@@ -113,12 +114,12 @@ cd colab-auto
 > 为什么 Colab URL 没有原生自动运行参数？Google Colab 网页端出于安全限制，不接受类似 `?autorun=1` 的参数在打开页面后自动运行代码。因此 `colab-auto` 提供了「内核直接执行」与「浏览器油猴脚本」两套方案。
 
 1. **内核直接执行（`kernel` 模式，免插件）**
-   - 抢卡或点击右侧 **「运行笔记」** 时，由 [`colab_notebook_runner.py`](colab_notebook_runner.py) 通过 `colab exec` Jupyter 内核通道直接运行代码/单元格：
+   - 在**抢卡成功后自动运行**或在调试控制台中点击 **「▶ 运行勾选单元」** / 单元卡片 **「▶ 运行」** 时，由 [`colab_notebook_runner.py`](colab_notebook_runner.py) 先经运行时代理执行 `BUSY`/`NOT_FOUND`/`AUTH_ERROR` 秒级预检（勾选「忙时自动中断」时可先发送 SIGINT 并轮询恢复后继续），再通过 `colab exec` Jupyter 内核通道执行代码/单元格（主界面「查看笔记运行情况」仅用于只读查看与打开控制台，不会自动重跑）：
      - **VM 路径**：`/content/xxx.ipynb`、`/content/xxx.py`、`/drive/MyDrive/xxx.ipynb` 直接在云端环境执行（执行 `.ipynb` 单元时包裹在局部函数隔离全局命名空间并使用 `store_history=False`；遇到 `/content/drive/` 或 `/drive/` 时自动等待最多 10 秒以待挂载刷盘）。
      - **本地 `.ipynb` / `.py` 文件**：通过 `TemporaryDirectory` 复制临时副本执行并在结束后自动清理，不污染源文件。
      - **公开 GitHub / Gist 链接**：支持 `github.com/.../blob/...` 自动转 `raw.githubusercontent.com`，以及 `colab.research.google.com/gist/...`、`gist.github.com/...` 自动转 `gist.githubusercontent.com/.../raw` 获取并执行。
      - **单元跳过与容错执行**：单元 `metadata.tags` 含 `skip-autorun` 或源码含 `# colab-auto: skip`（不区分大小写）时自动跳过（本地 `.ipynb` 仅过滤临时副本，不修改原文件）；开启 `continue_on_error`（GUI 勾选框或 CLI `--auto-run-continue-on-error`）后单单元报错会记录并继续执行后续单元；底层 `_exec_colab_subcommand` 遇到 `502`/`503`/`504`/连接重置等瞬态错误自动重试 1 次。
-     - **私有 Google Drive 笔记说明**：因 `google-colab-cli` 默认 OAuth 作用域受限为 `drive.file`，内核通道无法匿名或直接下载他人/私人 Google Drive 笔记本。当配置为 `kernel`、路径为空、目标为 Drive 链接时，抢卡（开启 `open_browser`）与 GUI 手动点击 **「运行笔记」** 均会自动附加 `#colab_auto_run=1` 并在浏览器打开，由油猴脚本接管自动运行。
+     - **私有 Google Drive 笔记说明**：因 `google-colab-cli` 默认 OAuth 作用域受限为 `drive.file`，内核通道无法匿名或直接下载他人/私人 Google Drive 笔记本。当配置为 `kernel`、路径为空、目标为 Drive 链接时，仅在**抢卡成功自动运行**（开启 `open_browser`）时自动附加 `#colab_auto_run=1` 并在浏览器打开，由油猴脚本接管自动运行；手动选中已有会话执行「查看笔记运行情况」「🌐 网页打开」或「复制链接」时不会附加 `#colab_auto_run=1`。
 2. **浏览器油猴脚本（`browser_script` 模式，网页 UI 全部运行 + 网页端防断连）**
    - 打开浏览器时在 URL 末尾追加 `#colab_auto_run=1` 锚点（[`colab_session_binder.py`](colab_session_binder.py) 会自动清理该锚点，不影响 `nbh` 绑定哈希计算）。
    - 将 [`colab_autorun.user.js`](colab_autorun.user.js)（**v1.3.0**）导入 Tampermonkey / Violentmonkey 后，脚本在 `document-start` 捕获并移除 hash 标记，O(1) 短路穿透 Shadow DOM 等待最多 `60` 秒（含 `10` 秒连接宽限）至编辑器与运行时就绪；触发前先校验 `isNotebookAlreadyRunning()` 防止重复重跑，随后触发全部运行并进入 `12` 秒确认窗口（自动确认「不受信任笔记本 / Run anyway / 仍然运行」弹窗，严格跳过 CAPTCHA 与无 GPU 提示框；若 `3.5` 秒仍未运行则自动升级回退一次），同时展示 4 秒自动消失的右下角状态浮层并维持 `55~70s` 抖动防断连保活。
@@ -158,7 +159,7 @@ cd colab-auto
 | `nvidia-smi` 不可用 / `NVIDIA-SMI not found` | 当前选中会话为 `CPU` / `CPU-HIGH` / `TPU (V5E1/V6E1)` | GPU 遥测与防空烧仅适用于 NVIDIA GPU 运行时，非 GPU 会话下防空烧会自动跳过 |
 | 请求超时 / `HTTP 429` / `502` / `503` / 代理异常 | 本地代理不通、跨区代理握手抖动或 Colab 服务端限流 | 用 **「环境自检」** / `.\start.cmd --doctor` 核查代理环境变量；限流时请开启 **「稳健防风控(推荐)」** 降低请求频率，切勿高并发强刷 |
 | `Usage Limit` / `CAPTCHA` / `HTTP 412` | 触发 Colab 动态配额风控、人机验证或并发会话数达上限 | 限流期间等待 `GrabPacer` 自动冷却退避；`412` 时先在右侧 **「释放会话」** 腾出名额 |
-| 自动运行提示私有 Drive 笔记本 `drive.file` 权限受限 | CLI OAuth 仅授权读取本工具创建的文件，无法匿名下载私有 Drive 笔记 | 选择本地 `.ipynb`/`.py` 文件、填挂载后的 `/content/drive/...` 路径，或启用 **「浏览器油猴脚本」** 模式（开启「浏览器打开」时 `kernel` 模式也会自动附加 `#colab_auto_run=1` 接力） |
+| 自动运行提示私有 Drive 笔记本 `drive.file` 权限受限 | CLI OAuth 仅授权读取本工具创建的文件，无法匿名下载私有 Drive 笔记 | 选择本地 `.ipynb`/`.py` 文件、填挂载后的 `/content/drive/...` 路径，或启用 **「浏览器油猴脚本」** 模式（开启「浏览器打开」时 `kernel` 模式抢卡自动运行也会自动附加 `#colab_auto_run=1` 接力；手动查看已有会话不会附加） |
 
 ---
 
@@ -221,6 +222,7 @@ cd colab-auto
 | `--notebook-url URL` / `--no-bind-notebook` | 无 / 开启绑定 | 目标笔记本直连地址与禁用原生 `nbh` 绑定开关 |
 | `--authuser N` | 不指定 | Google 多账号浏览器索引（如 `0`、`1`） |
 | `--auto-run-notebook` / `--auto-run-mode` / `--auto-run-file` | 关闭 / `kernel` / 空 | 抢卡后自动运行笔记（`kernel` / `browser_script` / `both`） |
+| `--auto-run-cells` | 空（全部有效单元） | 仅自动运行指定 1 起始代码单元编号（如 `1`、`1,2`、`1-3`） |
 | `--auto-run-continue-on-error` / `--auto-regrab` | 关闭 / 关闭 | 内核执行单单元报错时继续后续单元；保活确认会话已释放时自动重新抢卡 |
 | `--export-ssh-config [SESSION]` / `--ssh-forward-ports SPEC` | 无 / 空 | 输出可写入 `~/.ssh/config` 的 VS Code Remote-SSH 配置块（支持端口转发如 `6006, 8888`） |
 | `--no-anti-flag` / `--inter-gpu-delay` / `--max-backoff` / `--gpu-cooldown` / `--max-attempts-per-hour` | 开启 / `2.5` / `300` / `300` / `60` | `GrabPacer` 防风控节流守护全套参数 |
@@ -248,7 +250,7 @@ colab-auto/
 ├── colab_ssh_helper.py           # SSH 诊断、Ed25519 生成、VS Code Remote-SSH 配置与 403 补丁
 ├── colab_autorun.user.js         # Tampermonkey/Violentmonkey 自动运行与防断连脚本 (v1.3.0)
 ├── colab_auto_config.example.json# 全脱敏默认配置模板（可复制为 colab_auto_config.json 使用）
-├── CHANGELOG.md                  # 中文版本更新日志（v1.0.0 ~ v2.0.1）
+├── CHANGELOG.md                  # 中文版本更新日志（v1.0.0 ~ v2.1.1）
 ├── gui.cmd / start.cmd / colab.cmd# Windows 启动与快捷 CLI 入口
 ├── pyproject.toml / uv.lock      # Python >= 3.12 与 google-colab-cli >= 0.8.0 依赖锁定
 └── .gitignore                    # 排除 .venv/、colab_auto_config.json、session_bindings.json、session_notebook_states.json、profiles/

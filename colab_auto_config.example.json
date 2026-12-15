@@ -81,6 +81,8 @@
   "auto_run_mode": "kernel",
   "auto_run_notebook_path": "",
   "auto_run_timeout": 300.0,
+  "auto_run_cell_scope": "all",
+  "auto_run_cells": "",
   "anti_flag_guard": true,
   "inter_gpu_delay_sec": 2.5,
   "adaptive_backoff": true,

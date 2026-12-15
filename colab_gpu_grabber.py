@@ -66,6 +66,8 @@ SESSION_LINE_RE = re.compile(
 SHAPE_RE = re.compile(r"\bShape:\s*([^|]+)", re.IGNORECASE)
 CREATING_SESSION_RE = re.compile(r"\[colab\]\s+Creating session '([^']+)'")
 URL_RE = re.compile(r"https://\S+")
+_COLAB_UPDATE_RUN_LINE_RE = re.compile(r"^\[colab\]\s+Run\s+'[^']+'\s+to\s+update\.?$")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 AUTH_ERROR_PATTERNS = (
     "eoferror",
@@ -424,8 +426,63 @@ def has_retryable_error(text: str) -> bool:
     return any(pattern in lowered for pattern in RETRYABLE_ERROR_PATTERNS)
 
 
+def is_colab_update_banner_line(line: str) -> bool:
+    """Return True if a single output line belongs to `colab_cli/auto_update.py` upgrade banner."""
+    if not isinstance(line, str):
+        return False
+    stripped = _ANSI_ESCAPE_RE.sub("", line).strip()
+    if not stripped:
+        return False
+    if stripped.startswith("[colab] A new version of Colab CLI is available:"):
+        return True
+    if stripped == "[colab] You can run 'colab update --install' to upgrade in place.":
+        return True
+    if _COLAB_UPDATE_RUN_LINE_RE.match(stripped):
+        return True
+    if stripped.startswith('[colab] To silence this check, set "enable_update_check": false'):
+        return True
+    return False
+
+
+def strip_colab_update_banner(text: str) -> str:
+    """Remove `colab-cli` upgrade banner lines and blank lines caused by them."""
+    if not isinstance(text, str):
+        return ""
+    if not text:
+        return ""
+    lines = text.splitlines()
+    banner_flags = [is_colab_update_banner_line(ln) for ln in lines]
+    if not any(banner_flags):
+        return text
+    kept: list[str] = []
+    idx = 0
+    total = len(lines)
+    while idx < total:
+        if banner_flags[idx]:
+            if kept and not kept[-1].strip():
+                kept.pop()
+            while idx < total and banner_flags[idx]:
+                idx += 1
+            if idx < total and not lines[idx].strip():
+                idx += 1
+            continue
+        kept.append(lines[idx])
+        idx += 1
+    while kept and not kept[0].strip():
+        kept.pop(0)
+    while kept and not kept[-1].strip():
+        kept.pop()
+    return "\n".join(kept)
+
+
 def _summarize_output(stdout: str, stderr: str) -> str:
-    combined = "\n".join(part.strip() for part in (stderr, stdout) if part and part.strip())
+    cleaned_parts = []
+    for part in (stderr, stdout):
+        if isinstance(part, str) and part.strip():
+            cleaned = strip_colab_update_banner(part).strip()
+            if cleaned:
+                cleaned_parts.append(cleaned)
+    combined = "\n".join(cleaned_parts)
     if not combined:
         return "无输出"
     lines = [line.strip() for line in combined.splitlines() if line.strip()]
@@ -566,12 +623,13 @@ def fetch_usage_info(
 
     stdout = proc.stdout or ""
     stderr = proc.stderr or ""
+    cleaned_stdout = strip_colab_update_banner(stdout).strip()
     if proc.returncode != 0:
         return False, f"colab usage 退出码 {proc.returncode}: {_summarize_output(stdout, stderr)}"
-    combined = f"{stdout}\n{stderr}"
-    if not stdout.strip() and has_auth_error(combined):
+    combined = f"{cleaned_stdout}\n{strip_colab_update_banner(stderr)}"
+    if not cleaned_stdout and has_auth_error(combined):
         return False, f"Colab 认证失败或未登录: {_summarize_output(stdout, stderr)}"
-    return True, stdout.strip()
+    return True, cleaned_stdout
 
 
 def fetch_session_url(
@@ -600,16 +658,44 @@ def fetch_session_url(
     return match.group(0) if match else None
 
 
+def _append_authuser_query(url: str, authuser: str) -> str:
+    clean_authuser = authuser.strip() if isinstance(authuser, str) else ""
+    if not clean_authuser:
+        return url
+    if not clean_authuser.isascii() or not clean_authuser.isdigit():
+        raise ValueError(
+            f"Invalid --authuser {authuser!r}; must be a non-negative integer"
+        )
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return url
+    kept_params = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if k != "authuser"
+    ]
+    kept_params.append(("authuser", clean_authuser))
+    return urlunsplit(
+        (parts.scheme, parts.netloc, parts.path, urlencode(kept_params), parts.fragment)
+    )
+
+
 def build_connect_url(
     endpoint: str,
     *,
     notebook_url: str | None = None,
+    authuser: str = "",
     host: str = DEFAULT_COLAB_HOST,
 ) -> str:
     """Build a Colab browser URL that attaches directly to an existing endpoint."""
     clean_endpoint = endpoint.strip("/")
     backend_path = f"/tun/m/{clean_endpoint}"
     dbu_value = quote(backend_path, safe="")
+    clean_authuser = authuser.strip() if isinstance(authuser, str) else ""
+    if clean_authuser and (not clean_authuser.isascii() or not clean_authuser.isdigit()):
+        raise ValueError(
+            f"Invalid --authuser {authuser!r}; must be a non-negative integer"
+        )
 
     if notebook_url and notebook_url.strip():
         parts = urlsplit(notebook_url.strip())
@@ -619,8 +705,12 @@ def build_connect_url(
             )
         origin = f"{parts.scheme}://{parts.netloc}"
         kept_params = [
-            (k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "dbu"
+            (k, v)
+            for k, v in parse_qsl(parts.query, keep_blank_values=True)
+            if k != "dbu" and not (clean_authuser and k == "authuser")
         ]
+        if clean_authuser:
+            kept_params.append(("authuser", clean_authuser))
         query = urlencode(kept_params)
         query = f"{query}&dbu={dbu_value}" if query else f"dbu={dbu_value}"
         path = parts.path or "/notebooks/empty.ipynb"
@@ -628,9 +718,10 @@ def build_connect_url(
         return urlunsplit((parts.scheme, parts.netloc, path, query, fragment))
 
     host_clean = host.rstrip("/")
+    auth_prefix = f"authuser={clean_authuser}&" if clean_authuser else ""
     return (
         f"{host_clean}/notebooks/empty.ipynb"
-        f"?dbu={dbu_value}"
+        f"?{auth_prefix}dbu={dbu_value}"
         f"#datalabBackendUrl={host_clean}{backend_path}"
     )
 
@@ -677,14 +768,16 @@ def resolve_connect_url(
                     return binding.canonical_url
 
     if notebook_url and endpoint:
-        return build_connect_url(endpoint, notebook_url=notebook_url)
+        return build_connect_url(
+            endpoint, notebook_url=notebook_url, authuser=colab_authuser
+        )
     url = fetch_session_url(
         colab_bin, session_name, env, global_opts, runner=runner, stop_event=stop_event
     )
     if url:
-        return url
+        return _append_authuser_query(url, colab_authuser)
     if endpoint:
-        return build_connect_url(endpoint)
+        return build_connect_url(endpoint, authuser=colab_authuser)
     return None
 
 
@@ -3097,6 +3190,7 @@ def _run_auto_run_notebook_step(
     notebook_url: str | None,
     auto_run_timeout: float,
     auto_run_continue_on_error: bool = False,
+    auto_run_cells: str = "",
     clock: Callable[[], datetime],
     runner: Callable[..., subprocess.CompletedProcess[str]],
     log_callback: Callable[[str, str], None] | None,
@@ -3121,6 +3215,34 @@ def _run_auto_run_notebook_step(
             log_callback(lvl, line)
 
     effective_cb = _tracked_log if log_callback is not None else None
+    cells_spec = auto_run_cells.strip() if isinstance(auto_run_cells, str) else ""
+    selected_cells: list[int] | None = None
+    if cells_spec:
+        try:
+            import colab_auto_config as cfg_mod
+
+            parsed_cells = cfg_mod.parse_auto_run_cells_spec(cells_spec)
+            selected_cells = parsed_cells or None
+        except ValueError as exc:
+            log(
+                f"[AutoRun] 自动运行单元范围无效（不影响已抢到的卡）：{exc}",
+                clock=clock,
+                level="WARN",
+                log_callback=log_callback,
+            )
+            return
+
+    scope_desc = (
+        f"仅指定单元 {selected_cells}"
+        if selected_cells is not None
+        else "默认全部核心单元"
+    )
+    log(
+        f"[AutoRun] 自动运行单元范围：{scope_desc}",
+        clock=clock,
+        log_callback=log_callback,
+    )
+
     try:
         import colab_notebook_runner as nb_runner
 
@@ -3136,10 +3258,13 @@ def _run_auto_run_notebook_step(
         try:
             sig = inspect.signature(nb_runner.run_notebook_on_session)
             params = sig.parameters
-            if "continue_on_error" in params or any(
+            has_var_kw = any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-            ):
+            )
+            if "continue_on_error" in params or has_var_kw:
                 nb_kwargs["continue_on_error"] = bool(auto_run_continue_on_error)
+            if "selected_cells" in params or has_var_kw:
+                nb_kwargs["selected_cells"] = selected_cells
         except (TypeError, ValueError):
             pass
 
@@ -3162,7 +3287,7 @@ def _run_auto_run_notebook_step(
     if nb_res.ok:
         hint = f"（{nb_res.cells_hint}）" if nb_res.cells_hint else ""
         log(
-            f"[AutoRun] 笔记自动运行完成 [{nb_res.source}]{hint}: {nb_res.detail}",
+            f"[AutoRun] 笔记自动运行完成 [{nb_res.source}]（{scope_desc}）{hint}: {nb_res.detail}",
             clock=clock,
             level="SUCCESS",
             log_callback=log_callback,
@@ -3230,6 +3355,7 @@ def run_loop(
     auto_run_notebook_path: str = "",
     auto_run_timeout: float = 300.0,
     auto_run_continue_on_error: bool = False,
+    auto_run_cells: str = "",
     auto_regrab: bool = False,
     json_output: bool = False,
     webhook_url: str | None = None,
@@ -3596,6 +3722,7 @@ def run_loop(
                     notebook_url=notebook_url,
                     auto_run_timeout=auto_run_timeout,
                     auto_run_continue_on_error=auto_run_continue_on_error,
+                    auto_run_cells=auto_run_cells,
                     clock=clock,
                     runner=runner,
                     log_callback=log_callback,
@@ -4015,6 +4142,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="自动运行笔记本超时秒数（默认: 300）",
     )
     parser.add_argument(
+        "--auto-run-cells",
+        default="",
+        help="可选：仅自动运行指定代码单元编号（1 起始，如 1、1,2 或 1-3）；留空则按默认跳过标记规则运行全部单元",
+    )
+    parser.add_argument(
         "--auto-run-continue-on-error",
         action="store_true",
         help="内核自动运行 .ipynb 时，单单元报错后继续执行后续单元",
@@ -4254,6 +4386,18 @@ def _apply_profile_to_args(
         str(getattr(profile, "auto_run_notebook_path", "")).strip(),
     )
     set_if_unset("auto_run_timeout", float(getattr(profile, "auto_run_timeout", 300.0)))
+    raw_cell_scope = getattr(profile, "auto_run_cell_scope", "all")
+    cell_scope = (
+        raw_cell_scope if isinstance(raw_cell_scope, str) else "all"
+    ).strip().lower()
+    raw_auto_run_cells = getattr(profile, "auto_run_cells", "")
+    clean_auto_run_cells = (
+        raw_auto_run_cells.strip() if isinstance(raw_auto_run_cells, str) else ""
+    )
+    set_if_unset(
+        "auto_run_cells",
+        clean_auto_run_cells if cell_scope == "selected" else "",
+    )
     set_if_unset(
         "auto_run_continue_on_error",
         bool(getattr(profile, "auto_run_continue_on_error", False)),
@@ -4406,6 +4550,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--max-attempts-per-hour 不能小于 0")
     if not math.isfinite(args.auto_run_timeout) or args.auto_run_timeout < 0:
         parser.error("--auto-run-timeout 不能小于 0")
+    raw_auto_run_cells = args.auto_run_cells if isinstance(args.auto_run_cells, str) else ""
+    if raw_auto_run_cells.strip():
+        import colab_auto_config as cfg_mod
+
+        try:
+            cfg_mod.parse_auto_run_cells_spec(raw_auto_run_cells)
+        except ValueError as exc:
+            err_msg = f"--auto-run-cells 参数无效：{exc}"
+            log(err_msg, level="ERROR")
+            _print_stderr_safe(err_msg)
+            return 2
     if args.notebook_url:
         try:
             build_connect_url("validate", notebook_url=args.notebook_url)
@@ -4519,6 +4674,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             auto_run_notebook_path=args.auto_run_file,
             auto_run_timeout=args.auto_run_timeout,
             auto_run_continue_on_error=args.auto_run_continue_on_error,
+            auto_run_cells=args.auto_run_cells,
             auto_regrab=args.auto_regrab,
             json_output=args.json,
             webhook_url=args.webhook,
